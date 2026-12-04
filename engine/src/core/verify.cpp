@@ -2271,8 +2271,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
                                     wout->native_type == 8;
-                if (use_mk) {
-                    mk_in_graph_ = true;
+                bool q4_head = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                static const bool q4_requested = env_on("STRATA_HIP_Q5_GDN");
+                q4_head = q4_requested && !br && !sidem && !side_proj && !batch_rec_ && !self_commit && !prof_on_ &&
+                          tb == 0 && T == 1 && n == 1 && N == 2048 && C == 8192 && ZV == 4096 && HK == 16 && HV == 32 &&
+                          wqkv->native_type == 13 && wg->native_type == 13 && wout->native_type == 13;
+#endif
+                if (use_mk || q4_head) {
+                    if (use_mk) mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
                     mka.x = xm; mka.xq = xq_; mka.w_qkv = wqkv->native_data; mka.w_z = wg->native_data; mka.w_out = wout->native_data;
                     mka.qkv = qkv; mka.z = z_; mka.hist = conv; mka.w_conv = (const float*) wc->data; mka.h = hb;
@@ -2282,6 +2289,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     mka.n_embd = (int) N; mka.conv_channels = (int) C; mka.value_dim = (int) ZV; mka.h_k = (int) HK; mka.h_v = (int) HV;
                     mka.eps = EPS; mka.counters = mk_counters_; mka.stall = m_mk_stall_;
                     if (q8_attn) mka.diag |= 32;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (q4_head) strata::kernels::q4_gdn_one(mka, cs);
+                    else
+#endif
                     strata::kernels::mk_gdn_dense(mka, n, cs);
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
                     il_ready = false;
@@ -2340,11 +2351,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+                bool paired_qkvz = false;
+#if defined(STRATA_USE_HIP)
+                static const bool pair_q5 = [] {
+                    const char* flag = std::getenv("STRATA_HIP_Q5_QKVZ");
+                    return flag && std::strcmp(flag, "1") == 0;
+                }();
+                paired_qkvz = pair_q5 && !side_proj && !br && !prof_on_ && !batch_rec_ && n == 1 &&
+                              N == 2048 && C == 8192 && ZV == 4096 && wqkv->native_type == 13 && wg->native_type == 13;
+                if (paired_qkvz) native_q5_k_gdn_qkvz(wqkv->native_data, wg->native_data, xq_,
+                                                      qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, cs);
+#endif
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj && !paired_qkvz) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj && !paired_qkvz) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -2416,10 +2438,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !paired_qkvz) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !paired_qkvz) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP

@@ -266,14 +266,11 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 1)
-__global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
-                                        const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+__device__ __forceinline__ void q5_k_row_group(const Q5KBlock* w, const Q81Block* x, float* y,
+                                               int n_in, int n_out, int row0) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -304,6 +301,25 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
 }
+
+template<bool SmallK>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
+                                        const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    q5_k_row_group<SmallK>(w, x, y, n_in, n_out, (SmallK ? WARPS : 1) * int(blockIdx.x));
+}
+
+#if defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(WARPS * WARP) q5_k_gdn_qkvz_kernel(const Q5KBlock* qkv, const Q5KBlock* z,
+                                                                    const Q81Block* x, float* yq, float* yz) {
+    // PERF: both projections consume the same q8_1 row. Dispatch their existing row dots
+    // together, preserving the two output layouts consumed by convolution and the GDN step.
+    const int row = int(blockIdx.x);
+    if (row < 8192) q5_k_row_group<false>(qkv, x, yq, 2048, 8192, row);
+    else q5_k_row_group<false>(z, x, yz, 2048, 4096, row - 8192);
+}
+#endif
 
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
 // The weight block is only 2-byte aligned, so qs is intentionally loaded as
@@ -3369,6 +3385,14 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
         gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
+
+#if defined(STRATA_USE_HIP)
+void native_q5_k_gdn_qkvz(const void* qkv, const void* gate, const void* input, float* yq, float* yz, void* stream) {
+    q5_k_gdn_qkvz_kernel<<<8192 + 4096, dim3(WARP, WARPS), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q5KBlock*>(qkv), static_cast<const Q5KBlock*>(gate), static_cast<const Q81Block*>(input), yq, yz);
+    launch_check();
+}
+#endif
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
