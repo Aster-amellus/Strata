@@ -4461,6 +4461,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    // Optional calibration trace: one [layer, n_expert, count per expert] int32 record per routed chunk.
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> counts_file(nullptr, &std::fclose);
+    std::vector<int32_t> counts_record;
+    if (const char* path = std::getenv("STRATA_PREFILL_EXPERT_COUNTS"); path && *path) {
+        counts_file.reset(std::fopen(path, "ab"));
+        if (!counts_file) { err = std::string("prefill: cannot open expert counts: ") + path; return false; }
+        std::setvbuf(counts_file.get(), nullptr, _IONBF, 0);
+        counts_record.resize(2 + g.n_expert);
+        counts_record[1] = static_cast<int32_t>(g.n_expert);
+    }
+
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -6552,6 +6563,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
+                        }
+                        if (counts_file) {
+                            counts_record[0] = static_cast<int32_t>(l);
+                            std::copy_n(m.cnt.begin(), g.n_expert, counts_record.begin() + 2);
+                            if (std::fwrite(counts_record.data(), sizeof(int32_t), counts_record.size(), counts_file.get()) != counts_record.size()) {
+                                err = "prefill: failed to append expert counts"; return false;
+                            }
                         }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
