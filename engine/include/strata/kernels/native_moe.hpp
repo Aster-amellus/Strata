@@ -23,6 +23,11 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+#if defined(STRATA_USE_HIP)
+/// One token. The caller has acquired the pool's completion flag on this stream. Only cold rows may be read from misses.
+void native_moe_combine_mapped_row(const float* misses, const float* hits, const int32_t* dst, const int32_t* count,
+                                   const float* weights, const float* shared, float* output, int64_t n_embd, void* stream);
+#endif
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus

@@ -18354,6 +18354,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_MAPPED_COMBINE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3754,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Downstream opt-in RX 9070 integration experiment; disabled unless selected by the benchmark profile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_MOE_I8",
    "backends": [
     "hip"

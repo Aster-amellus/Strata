@@ -153,6 +153,7 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
     }
     output4[c4] = sum;
 }
+template<bool MappedMisses = false>
 __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4_,
                                       const int32_t* dst_, const int32_t* count_,
                                       const float* weights_, const float4* shared4_,
@@ -185,13 +186,13 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const float w0 = weights[0];
-    float4 p0 = parts4[c4];
+    float4 p0 = MappedMisses && (mask & 1) ? make_float4(0, 0, 0, 0) : parts4[c4];
     if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
-        float4 p = parts4[int64_t(expert) * n4 + c4];
+        float4 p = MappedMisses && ((mask >> expert) & 1) ? make_float4(0, 0, 0, 0) : parts4[int64_t(expert) * n4 + c4];
         if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
         sum.x = fmaf(p.x, w, sum.x);
         sum.y = fmaf(p.y, w, sum.y);
@@ -266,13 +267,24 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
-    launch_pdl(combine_k10_vec4_hits, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+    launch_pdl(combine_k10_vec4_hits<false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
                static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                reinterpret_cast<const float4*>(hits), dst, count, weights, reinterpret_cast<const float4*>(shared),
                reinterpret_cast<float4*>(output), n4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#if defined(STRATA_USE_HIP)
+void native_moe_combine_mapped_row(const float* misses, const float* hits, const int32_t* dst, const int32_t* count,
+                                   const float* weights, const float* shared, float* output, int64_t n_embd, void* stream) {
+    const int64_t n4 = n_embd / 4;
+    combine_k10_vec4_hits<true><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(misses), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
