@@ -50912,6 +50912,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_COLD_INPUT",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 764,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Downstream opt-in RX 9070 integration experiment; disabled unless selected by the benchmark profile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_DENSE_FP4",
    "backends": [
     "cuda-hip"

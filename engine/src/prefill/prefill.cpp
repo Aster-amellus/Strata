@@ -726,6 +726,12 @@ inline double cpu_share_env() {   // -1: measured
     const double v = cpu_share_explicit();
     return v == -2.0 ? (g_share_default ? (g_share_fixed >= 0.0 ? g_share_fixed : -1.0) : 0.0) : v;
 }
+#if defined(STRATA_USE_HIP)
+inline bool sparse_cpu_inputs() {
+    const char* e = std::getenv("STRATA_PF_COLD_INPUT");
+    return e && e[0] == '1';
+}
+#endif
 inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
 // STRATA_PF_PEER_CPU=1 (opt-in): the share also runs beside a peer GPU (--peer-device), which it otherwise leaves off.  It
 // takes only experts that neither card computes, and its rows go before the peer's block, so the peer's stays the tail
@@ -2886,9 +2892,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         pin(m.cpu_ones, m.cpu_ones_n, rows);
         if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
         if (!m.cpu_x_stream) {
+            unsigned done_flags = cudaEventDisableTiming;
+#if defined(STRATA_USE_HIP)
+            if (sparse_cpu_inputs()) done_flags |= hipEventReleaseToSystem;
+#endif
             if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
+                cudaEventCreateWithFlags(&m.cpu_x_done, done_flags) != cudaSuccess) {
                 if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
                 if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
                 if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
@@ -4454,6 +4464,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
+#if defined(STRATA_USE_HIP)
+    const float* checked_cpu_x = nullptr;
+    float* mapped_cpu_x = nullptr;
+#endif
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -6458,6 +6472,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t want = (size_t) T * N;
                             if (m.cpu_x_n < want) {
                                 cpu_cold = true;
+#if defined(STRATA_USE_HIP)
+                                checked_cpu_x = nullptr;
+#endif
                                 if (m.cpu_x) cudaFreeHost(m.cpu_x);
                                 m.cpu_x = nullptr;
                                 m.cpu_x_n = 0;
@@ -6470,22 +6487,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             if (cpu_maybe) {
-                                if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
+                                cpu_x_async = m.cpu_x_stream && m.cpu_x_ready && m.cpu_x_done;
+                                cudaStream_t input_stream = cpu_x_async ? m.cpu_x_stream : m.cs;
+                                if (cpu_x_async) {
                                     cudaEventRecord(m.cpu_x_ready, m.cs);
-                                    cudaStreamWaitEvent(m.cpu_x_stream, m.cpu_x_ready, 0);
-                                    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_x_stream);
-                                    cudaEventRecord(m.cpu_x_done, m.cpu_x_stream);
-                                    cpu_x_async = true;
-                                } else {
-                                    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
+                                    cudaStreamWaitEvent(input_stream, m.cpu_x_ready, 0);
                                 }
+#if defined(STRATA_USE_HIP)
+                                const bool sparse = sparse_cpu_inputs() && !m.pp && m.host_res && m.cache &&
+                                                    g.n_expert == 256 && N % 4 == 0;
+                                if (sparse && checked_cpu_x != m.cpu_x) {
+                                    checked_cpu_x = m.cpu_x;
+                                    if (cudaHostGetDevicePointer((void**) &mapped_cpu_x, m.cpu_x, 0) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        mapped_cpu_x = nullptr;
+                                    }
+                                }
+                                if (sparse && mapped_cpu_x) {
+                                    // On the compute stream, the routing sync below publishes the rows to the CPU.
+                                    // A separate input stream publishes them through its system-release event.
+                                    if (!publish_cold_inputs(m.mixed, mapped_cpu_x, m.ids, m.host_res + l * g.n_expert,
+                                                             (int) T, (int) N, (int) K, input_stream)) {
+                                        err = "prefill: publishing the CPU expert activation rows failed";
+                                        return false;
+                                    }
+                                } else
+#endif
+                                {
+                                    const auto rc = cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float),
+                                                                    cudaMemcpyDeviceToHost, input_stream);
+                                    if (rc != cudaSuccess) {
+                                        err = std::string("prefill: copying CPU expert inputs: ") + cudaGetErrorString(rc);
+                                        return false;
+                                    }
+                                }
+                                if (cpu_x_async) cudaEventRecord(m.cpu_x_done, input_stream);
                             }
                         }
                         // #579: a stall here is the GPU (this layer's attention and router, or the previous layer's
                         // work), not the host: the watchdog's report says so (only its text changes)
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
-                        cudaStreamSynchronize(m.cs);
+                        if (const auto rc = cudaStreamSynchronize(m.cs); rc != cudaSuccess) {
+                            err = std::string("prefill: waiting for routed ids and CPU expert inputs: ") + cudaGetErrorString(rc);
+                            return false;
+                        }
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)

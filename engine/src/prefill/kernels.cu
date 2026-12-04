@@ -3560,6 +3560,34 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
                                                                                 ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_norm_rs");
 }
+#if defined(STRATA_USE_HIP)
+namespace {
+struct ColdExpertMask { uint32_t bits[8]; };
+__global__ void cold_input_rows_kernel(const float4* __restrict__ mixed, float4* __restrict__ host,
+                                       const int32_t* __restrict__ ids, ColdExpertMask cold, int vectors, int routes) {
+    const int token = blockIdx.x;
+    bool needed = false;
+    for (int rank = 0; rank < routes; ++rank) {
+        const unsigned e = (unsigned) ids[token * routes + rank];
+        // The host validates the ids after its existing routing sync.
+        if (e < 256 && (cold.bits[e >> 5] & (1u << (e & 31)))) { needed = true; break; }
+    }
+    if (!needed) return;
+    const size_t base = (size_t) token * vectors;
+    for (int i = threadIdx.x; i < vectors; i += blockDim.x) host[base + i] = mixed[base + i];
+}
+}
+bool publish_cold_inputs(const float* mixed, float* mapped_host, const int32_t* ids, const int32_t* resident,
+                         int tokens, int width, int routes, void* stream) {
+    ColdExpertMask cold{};
+    for (int e = 0; e < 256; ++e)
+        if (resident[e] < 0) cold.bits[e >> 5] |= 1u << (e & 31);
+    cold_input_rows_kernel<<<tokens, 128, 0, (cudaStream_t)stream>>>(
+        (const float4*)mixed, (float4*)mapped_host, ids, cold, width / 4, routes);
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
