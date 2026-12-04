@@ -25,6 +25,7 @@
 #include <cuda_bf16.h>
 #endif
 #include <cuda_runtime.h>
+#include "strata/kernels/dequant_bf16.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -6685,6 +6686,9 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 }
 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+#if defined(STRATA_USE_HIP)
+    if (try_q8_0_bf16_flat(q8, n_blocks, bf16, stream)) return;
+#endif
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
 }
 

@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -304,6 +305,56 @@ bool dequant_wide_on() {
     return per_dev[dev] == 2;
 }
 
+#if defined(STRATA_USE_HIP)
+static bool q8_flat_requested() {
+    const char* v = std::getenv("STRATA_Q8_FLAT");
+    return v && v[0] == '1';
+}
+
+// PERF: canonical Q8_0 is a contiguous stream of 34-byte blocks. Four lanes expand
+// one block and write four 128-bit vectors. No division by the number of blocks in a row.
+template<class T>
+__global__ void q8_flat_kernel(const uint8_t* __restrict__ blocks, int64_t count, T* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t block = i >> 2;
+    if (block >= count) return;
+    const uint8_t* b = blocks + 34 * block;
+    const uint8_t* codes = b + 2 + 8 * (i & 3);
+    __align__(16) T result[8];
+#if defined(__gfx1201__)
+    if constexpr (std::is_same_v<T, H16>) {
+        // Each half is 1024 + (code XOR 128). Subtracting 1152 recovers the
+        // signed code exactly; the half multiply then rounds the product once.
+        const __half scale = __ushort_as_half(*(const uint16_t*) b);
+        const __half2 scales = __halves2half2(scale, scale);
+        const __half2 bias = __float2half2_rn(1152.f);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint32_t word;
+            __builtin_memcpy(&word, codes + 4*j, sizeof(word));
+            word ^= 0x80808080u;
+            const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, word, 0x04010400u);
+            const uint32_t hi = __builtin_amdgcn_perm(0x64646464u, word, 0x04030402u);
+            const __half2 q0 = __hsub2(__builtin_bit_cast(__half2,lo),bias);
+            const __half2 q1 = __hsub2(__builtin_bit_cast(__half2,hi),bias);
+            const uint32_t p0 = __builtin_bit_cast(uint32_t,__hmul2(q0,scales));
+            const uint32_t p1 = __builtin_bit_cast(uint32_t,__hmul2(q1,scales));
+            __builtin_memcpy(result + 4*j, &p0, sizeof(p0));
+            __builtin_memcpy(result + 4*j+2, &p1, sizeof(p1));
+        }
+    } else
+#endif
+    {
+        const float d = h2f(b);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) put(result, j, (float)(int8_t)codes[j] * d);
+    }
+    auto* dst = reinterpret_cast<uint4*>(out + 8*i);
+#pragma unroll
+    for (int j = 0; j < (int) (sizeof(result)/sizeof(uint4)); ++j) dst[j] = reinterpret_cast<const uint4*>(result)[j];
+}
+#endif
+
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
 template <typename T>
@@ -417,6 +468,12 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     }
     if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
+#if defined(STRATA_USE_HIP)
+        if (q8_flat_requested() && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+            q8_flat_kernel<T><<<(unsigned)((4 * total + 255) / 256), 256, 0, st>>>(p + row0 * row_bytes, total, out);
+            return;
+        }
+#endif
         dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -482,6 +539,14 @@ namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29; }
 }  // namespace
+
+#if defined(STRATA_USE_HIP)
+bool try_q8_0_bf16_flat(const uint8_t* blocks, int64_t count, uint16_t* out, void* stream) {
+    if (!q8_flat_requested() || count <= 0 || (reinterpret_cast<uintptr_t>(out) & 15u)) return false;
+    q8_flat_kernel<uint16_t><<<(unsigned)((4 * count + 255) / 256), 256, 0, (cudaStream_t)stream>>>(blocks, count, out);
+    return true;
+}
+#endif
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
