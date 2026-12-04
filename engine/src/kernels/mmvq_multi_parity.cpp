@@ -29,6 +29,7 @@
 // group blocks differently: IQ4_XS takes 16 blocks per iteration with 4 warps and 8 with 2, so at n_in = 2048 (8
 // blocks of 256) each thread holds at most one block in both layouts and they coincide; its case uses n_in = 4096.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -36,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdlib>
 #include <string>
 #include <cstring>
@@ -83,7 +85,7 @@ bool ck(cudaError_t e, const char* what) {
 
 // Returns the number of outputs that differ bit for bit; counts the non-finite outputs and the differences on
 // outputs that are finite in both paths.
-long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran) {
+long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran, bool reference_q8_row = false) {
     ran = false;
     if (!strata::kernels::native_mmvq_supported(c.type)) return -1;
 
@@ -134,7 +136,10 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
 
     try {
+        if (reference_q8_row) strata::kernels::native_mmvq_set_multi_exact(true);
         strata::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
+        // With multi_exact off the single-column call uses the original Q8_0 reduction.
+        if (reference_q8_row) strata::kernels::native_mmvq_set_multi_exact(false);
         for (int j = 0; j < T; ++j)
             strata::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
                                          dsingle + (std::size_t) j * c.n_out, c.n_in, c.n_out, 1, s);
@@ -210,10 +215,43 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP)
+    const bool wave_rows = argc == 2 && std::strcmp(argv[1], "--q8-wave-rows") == 0;
+    if (wave_rows) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+        cudaDeviceProp prop{};
+        if (!ck(cudaGetDeviceProperties(&prop, 0), "device properties")) return 1;
+        if (!strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) return 77;
+#if defined(_WIN32)
+        _putenv_s("STRATA_HIP_Q8_WAVE_ROWS", "1");
+#else
+        setenv("STRATA_HIP_Q8_WAVE_ROWS", "1", 1);
+#endif
+    }
+#endif
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
-
+#if defined(STRATA_USE_HIP)
+    if (wave_rows) {
+        for (int k : {512, 2048, 4096}) {
+            const Case c{"Q8_0 wave row", 8, k, 515, 32, 34, {0, -1}};
+            for (int cols = 1; cols <= 4; ++cols) {
+                long long nonfinite = 0, finite_diff = 0;
+                bool ran = false;
+                if (compare(c, cols, s, nonfinite, finite_diff, ran, true) != 0 || !ran || nonfinite) {
+                    std::fprintf(stderr, "Q8_0 wave row mismatch at K=%d and %d columns\n", k, cols);
+                    return 1;
+                }
+            }
+        }
+        return ck(cudaStreamDestroy(s), "destroy") ? 0 : 1;
+    }
+#else
+    (void) argc;
+    (void) argv;
+#endif
     Totals on, off;
     const int bad = sweep(true, s, on);
     const int bad_off = sweep(false, s, off);

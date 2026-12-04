@@ -3860,6 +3860,54 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+// Preserve the four logical warp sums of the exact kernel. One physical wave owns a row;
+// its lanes combine their four partials locally without a workgroup barrier.
+template <int COLS, int K>
+__global__ void __launch_bounds__(128) q8_wave_row(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                    float* __restrict__ y, int rows) {
+    using F = SmallTraits<Q80Block, 8>;
+    constexpr int blocks = K / 32;
+    constexpr int groups = blocks < F::BPI ? blocks / (WARP / F::T) : WARPS;
+    static_assert(blocks % (WARP / F::T) == 0);
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    float total[COLS] = {};
+    const int qs = F::kqs(lane);
+#pragma unroll
+    for (int group = 0; group < groups; ++group) {
+        float part[COLS] = {};
+#pragma unroll
+        for (int b = 0; b < (blocks + F::BPI - 1) / F::BPI; ++b) {
+            const int k = b * F::BPI + (group * WARP + lane) / F::T;
+            const auto weight = F::load(w + (size_t) row * blocks + k, qs);
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) part[j] += F::apply(weight, x + j * blocks + k, qs);
+        }
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) total[j] += part[j];
+    }
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+        const float sum = warp_sum(total[j]);
+        if (lane == 0) y[(size_t) j * rows + row] = sum;
+    }
+}
+template <int K>
+void q8_wave_columns(const Q80Block* w, const Q81Block* x, float* y, int rows, int cols, cudaStream_t stream) {
+    const unsigned grid = (unsigned(rows) + 3) / 4;
+    switch (cols) {
+        case 1: q8_wave_row<1, K><<<grid, 128, 0, stream>>>(w, x, y, rows); break;
+        case 2: q8_wave_row<2, K><<<grid, 128, 0, stream>>>(w, x, y, rows); break;
+        case 3: q8_wave_row<3, K><<<grid, 128, 0, stream>>>(w, x, y, rows); break;
+        case 4: q8_wave_row<4, K><<<grid, 128, 0, stream>>>(w, x, y, rows); break;
+    }
+}
+}  // namespace
+#endif
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -3869,6 +3917,27 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool wave_rows = [] {
+        const char* v = std::getenv("STRATA_HIP_Q8_WAVE_ROWS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (wave_rows && g_multi_exact && ncols >= 1 && ncols <= 4 && n_out >= 512 &&
+        (n_in == 512 || n_in == 2048 || n_in == 4096) && dev_class() == 1) {
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        const auto* w = static_cast<const Q80Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto st = static_cast<cudaStream_t>(stream);
+        if (n_in == 512) q8_wave_columns<512>(w, x, y, n_out, ncols, st);
+        else if (n_in == 2048) q8_wave_columns<2048>(w, x, y, n_out, ncols, st);
+        else q8_wave_columns<4096>(w, x, y, n_out, ncols, st);
+        launch_check();
+        return;
+    }
+#endif
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }

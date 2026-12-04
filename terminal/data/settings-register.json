@@ -18615,6 +18615,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_Q8_WAVE_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3951,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/mmvq_multi_parity.cpp",
+     "line": 228
+    },
+    {
+     "file": "engine/src/kernels/mmvq_multi_parity.cpp",
+     "line": 230
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Downstream opt-in RX 9070 integration experiment; disabled unless selected by the benchmark profile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_QUEUE_PRIME",
    "backends": [
     "cuda-hip"
