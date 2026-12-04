@@ -6718,7 +6718,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool sort_full = !sort_all && use_mmq && mmq_plan().group_sort[(size_t) l] &&
                                                order.size() >= (size_t) MMQ_GROUP;
                         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * m.g->n_expert : nullptr;
-                        if (detail::mmq_resident_sort_eligible(tier_sort || ((sort_all || sort_full) && on_peer.empty()), use_mmq, lay.native,
+                        bool i8_ready_first = false;
+#if defined(STRATA_USE_HIP)
+                        const bool i8_sort = [] {
+                            const char* v = std::getenv("STRATA_I8_READY_FIRST");
+                            return v && std::strcmp(v, "1") == 0;
+                        }();
+                        i8_ready_first = i8_sort && lay.native && !stream_all && !m.pp && layer_res && !use_mmq &&
+                                         !strata::kernels::i8_fewrows_takes(strata::kernels::native_expert_i8_few_rows_limit(),
+                                                                           rows_local, (int64_t) order.size());
+#endif
+                        if (i8_ready_first || detail::mmq_resident_sort_eligible(tier_sort || ((sort_all || sort_full) && on_peer.empty()), use_mmq, lay.native,
                                 m.cache != nullptr, layer_res, m.g->n_expert, stream_all,
 #ifdef STRATA_WITH_LOOP
                                 !stream_all || seq_start[sidx] == seq_start[sidx + 1], tier_sort)) {
@@ -6734,8 +6744,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             detail::mmq_resident_sort_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order, slot_h, src_h,
                                                            detail::mmq_resident_sort_span(order.size(), MMQ_GROUP, sort_full),
-                                                           tier_sort ? layer_res : nullptr,
-                                                           layer_pin.empty() ? nullptr : layer_pin.data());
+                                                           (i8_ready_first || tier_sort) ? layer_res : nullptr,
+                                                           layer_pin.empty() ? nullptr : layer_pin.data(), !i8_ready_first);
                         }
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
@@ -7679,6 +7689,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // event releasing them all, as in the streamed walk).
                         const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         const bool gg_now = group_gather || group_resident;
+                        int i8_group_limit = MMQ_GROUP;
+#if defined(STRATA_USE_HIP)
+                        if (i8_l && !i8_few && group_resident && !m.pp)
+                            i8_group_limit = strata::kernels::native_expert_i8_inline_batch(i8_L);
+#endif
                         const int stage_n = group_resident ? STAGE_GRP : STAGE;
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                         int stage_next = 0;
@@ -7896,11 +7911,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             if (i8_l) {   // OWN-I8: the expert joins the int8 kernels' open group; the group's products run in the flush
-                                g8.add(j, blob_dev);
+                                g8.add(j, blob_dev, i8_group_limit);
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (!strata::prefill::i8grp::Group::last(j, order.size())) return true;
-                                flush(0);
-                                g8.reset();
+                                const bool last = strata::prefill::i8grp::Group::last(j, order.size(), i8_group_limit);
+                                // A wide inline group can hold more resident weights, but must release its
+                                // staged slots at the same limit the copy stream uses for its lookahead.
+                                if (last || gg_nslots == MMQ_GROUP) flush(0);
+                                if (last) g8.reset();
                                 return true;
                             }
                             if (use_mmq) {

@@ -93,9 +93,11 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
                                    std::vector<int32_t>& order, int32_t* slot, int32_t* src,
                                    size_t span = SIZE_MAX,
                                    const int32_t* layer_resident = nullptr,
-                                   const char* layer_pinned = nullptr) {
+                                   const char* layer_pinned = nullptr, bool sort_by_rows = true) {
     const bool use_tiers = layer_resident != nullptr || layer_pinned != nullptr;
-    std::stable_sort(order.begin(), order.begin() + (ptrdiff_t) std::min(span, order.size()), [&](int32_t a, int32_t b) {
+    if (!sort_by_rows) {
+        std::stable_partition(order.begin(), order.end(), [=](int32_t e) { return layer_resident[e] >= 0; });
+    } else std::stable_sort(order.begin(), order.begin() + (ptrdiff_t) std::min(span, order.size()), [&](int32_t a, int32_t b) {
         if (use_tiers) {
             const int ta = mmq_expert_tier(a, layer_resident, layer_pinned);
             const int tb = mmq_expert_tier(b, layer_resident, layer_pinned);
