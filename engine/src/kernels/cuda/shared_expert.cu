@@ -712,6 +712,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const bool fuse_q6 = [] {
+        const char* flag = std::getenv("STRATA_HIP_SHARED_Q6");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (fuse_q6 && n_tok == 1 && n_embd == 2048 && n_ff == 512 && native_bf16 && !gate_deferred &&
+        fused_swiglu_q81_enabled() && nw.gate_type == 14 && nw.up_type == 14 && nw.down_type == 14 &&
+        native_shared_q6_one(nw.gate_data, nw.up_data, nw.down_data, x, x_q8_1, gate_inp_bf16,
+                             gate, up, g, nw.q8_1, out, stream))
+        return;
+#endif
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     bool w64_tc_gate_done = false;

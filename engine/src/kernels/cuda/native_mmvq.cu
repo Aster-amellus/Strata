@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -768,15 +769,13 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 }
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
-template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 1)
-__global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
-                                        const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+template<bool SmallK, bool Scale = false>
+__device__ __forceinline__ void q6_k_rows(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out, int row0,
+                                        const float* raw_gate = nullptr) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -802,9 +801,62 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+        if (threadIdx.x == i && row0 + i < n_out) {
+            if constexpr (Scale) tmp[i] = __fmul_rn(tmp[i], __fdividef(1.0f, 1.0f + __expf(-*raw_gate)));
+            y[row0 + i] = tmp[i];
+        }
     }
 }
+
+template<bool SmallK>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
+                                        const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    q6_k_rows<SmallK>(w, x, y, n_in, n_out, (SmallK ? WARPS : 1) * int(blockIdx.x));
+}
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// PERF: The two Q6_K projections share an activation and the scalar gate has no dependency
+// on either result. Give the gate its own block so the down projection can scale as it stores.
+__global__ void __launch_bounds__(WARPS * WARP, 1)
+shared_q6_projections(const Q6KBlock* wg, const Q6KBlock* wu, const Q81Block* xq, float* gate, float* up,
+                      const float* x, const uint16_t* ws, float* raw_gate) {
+    const int row = int(blockIdx.x);
+    if (row < 512) {
+        q6_k_rows<false>(wg, xq, gate, 2048, 512, row);
+    } else if (row < 1024) {
+        q6_k_rows<false>(wu, xq, up, 2048, 512, row - 512);
+    } else {
+        // Match bf16_f32_mmvf_kernel<256>: two logical threads per physical thread,
+        // retaining the pairwise FMA order and both levels of its wave reduction.
+        __shared__ float partial[8];
+        const int lane = int(threadIdx.x), wave = int(threadIdx.y);
+#pragma unroll
+        for (int half_block = 0; half_block < 2; ++half_block) {
+            float acc = 0.0f;
+            for (int pair = half_block * 128 + wave * 32 + lane; pair < 1024; pair += 256) {
+                const uint32_t weight = reinterpret_cast<const uint32_t*>(ws)[pair];
+                const float2 v = reinterpret_cast<const float2*>(x)[pair];
+                acc = __fmaf_rn(__uint_as_float(weight << 16), v.x, acc);
+                acc = __fmaf_rn(__uint_as_float(weight & 0xffff0000u), v.y, acc);
+            }
+            acc = warp_sum(acc);
+            if (lane == 0) partial[4 * half_block + wave] = acc;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            const float dot = warp_sum(lane < 8 ? partial[lane] : 0.0f);
+            if (lane == 0) *raw_gate = dot;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(WARPS * WARP, 1)
+shared_q6_down(const Q6KBlock* w, const Q81Block* h, const float* raw_gate, float* out) {
+    q6_k_rows<true, true>(w, h, out, 512, 2048, WARPS * int(blockIdx.x), raw_gate);
+}
+#endif
 
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
@@ -3682,6 +3734,29 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+bool native_shared_q6_one(const void* wg, const void* wu, const void* wd, const float* x, const void* xq,
+                          const uint16_t* scalar_weights, float* gate, float* up, float* raw_gate,
+                          void* hq, float* out, void* stream) {
+    if (rdna_q6k_enabled()) return false;
+    for (const void* p : std::initializer_list<const void*>{wg, wu, wd, xq, scalar_weights, gate, up, raw_gate, hq, out})
+        validate_pointer(p);
+    if (!x || reinterpret_cast<std::uintptr_t>(x) % alignof(float2) != 0)
+        throw std::invalid_argument("shared Q6 scalar gate requires an aligned float2 input");
+    validate_stream(stream);
+    const dim3 threads(WARP, WARPS);
+    const auto cs = static_cast<cudaStream_t>(stream);
+    shared_q6_projections<<<1025, threads, 0, cs>>>(static_cast<const Q6KBlock*>(wg), static_cast<const Q6KBlock*>(wu),
+        static_cast<const Q81Block*>(xq), gate, up, x, scalar_weights, raw_gate);
+    launch_check();
+    native_swiglu_quantize_q8_1(gate, up, hq, 512, 1, stream);
+    shared_q6_down<<<2048 / WARPS, threads, 0, cs>>>(static_cast<const Q6KBlock*>(wd), static_cast<const Q81Block*>(hq),
+                                                    raw_gate, out);
+    launch_check();
+    return true;
+}
+#endif
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
