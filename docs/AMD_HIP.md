@@ -157,6 +157,7 @@ source-checkout option for developers, not a way to start the released app.
   that range and the ones after it stay unpinned and the log says so (`strata pin: ... (#3431)`); that start reads prompts more
   slowly but correctly. `STRATA_STACK_ISOLATE=0` runs the engine as before, without the reservation below 1 TiB.
 - **WMMA prompt attention** is opt-in on Windows (`STRATA_HIP_WMMA=1`); it is the default on gfx12 on Linux.
+  On gfx1201, set `STRATA_HIP_WMMA_FP16_KV=1` to try matrix-core prompt attention with FP16 KV in the Qwen4 GGUF engine (eight query heads per KV head). It also requires WMMA prompt attention to be enabled. The FP16 pool is unchanged, but the matrix products accumulate in a different order. Leave the switch unset to keep the existing path.
 
 **Memory the system keeps (Qwen4-35B-A3B UD builds, #8413).** On a Windows PC with a discrete card the Control raises setup's
 `--vram-reserve-mib 512` to the engine's own Windows floor for the card (1280 MiB on a 16 GB card, 960 on 10 to 12 GB, 640 on 6 to 8 GB):

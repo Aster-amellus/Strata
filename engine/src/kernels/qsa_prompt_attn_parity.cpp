@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -94,6 +95,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<int32_t> table(pages);
     for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
     std::shuffle(table.begin(), table.end(), rng);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (fmt == 0)
+        for (int64_t page = 0; page < pages; page += 17) table[page] = -1;
+#endif
     // queries at positions ctx - nq .. ctx - 1
     const int64_t cap = k::qsa_selection_width(ctx, s);
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
@@ -257,6 +262,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             double mx = -1e300;
             for (int64_t c = 0; c < w; ++c) {
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                if (table[cell / PS] < 0) { sco[c] = -std::numeric_limits<double>::infinity(); continue; }
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
                     const double kv = fmt == 2 ? q4v(k4, row, d)
@@ -272,11 +278,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                    if (table[cell / PS] < 0) continue;
                     const double vv = fmt == 2 ? q4v(v4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
-                const double r = a / l;
+                const double r = l > 0 ? a / l : 0.0;
                 const size_t at = (size_t) ((i * NH + h) * HD + d);
                 ref_scale = std::max(ref_scale, std::fabs(r));
                 err_old = std::max(err_old, std::fabs(o[at] - r));
@@ -288,6 +295,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // 2. new vs old everywhere
     double diff = 0, scale = 0;
     for (size_t i = 0; i < o.size(); ++i) {
+        if (!std::isfinite(nw[i]) || !std::isfinite(o[i])) diff = std::numeric_limits<double>::infinity();
         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
         scale = std::max(scale, (double) std::fabs(o[i]));
     }
@@ -350,6 +358,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         ck(cudaMalloc(&d_o16, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "malloc o16");
         ck(cudaMemset(d_o16, 0x5a, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "memset o16");
         const bool took = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld_pad, nq, nullptr);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!took) ok_gate = false;
+#endif
         if (took) {
             ck(cudaDeviceSynchronize(), "gated sync");
             std::vector<uint16_t> o16((size_t) (nq * ld_pad));
@@ -383,7 +394,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             cudaEventRecord(e1);
             ck(cudaEventSynchronize(e1), "time gated");
             cudaEventElapsedTime(&ms_gated, e0, e1);
-            ok_gate = max_ulp <= 1;
+            bool pad_ok = true;
+            for (int64_t t = 0; t < nq; ++t)
+                for (int64_t i = NH * HD; i < ld_pad; ++i) pad_ok &= o16[(size_t) (t * ld_pad + i)] == 0x5a5a;
+            ok_gate = max_ulp <= 1 && pad_ok;
             std::printf("%s fp16 gated ctx %lld, %lld queries (ld=%lld): max_h16_ulp=%d diff_bits=%lld/%lld max_abs=%.3g; "
                         "gated %.3f ms (ungated %.3f ms, old %.3f ms, %.2fx vs old)\n",
                         ok_gate ? "PASS" : "FAIL", (long long) ctx, (long long) nq, (long long) ld_pad, max_ulp,
@@ -500,6 +514,7 @@ int run_fp16_edges() {
 int main(int argc, char** argv) {
 #if defined(__HIP_PLATFORM_AMD__)
     // S6: on AMD the kernel under test is the RDNA4 matrix-core one (opt-in in the engine); other cards skip
+    bool fp16_gfx1201 = false;
     {
         int dev = 0;
         hipDeviceProp_t prop{};
@@ -508,10 +523,14 @@ int main(int argc, char** argv) {
             std::printf("SKIP: %s is not gfx11 / gfx12 (the matrix-core prompt attention)\n", prop.gcnArchName);
             return 77;
         }
+        fp16_gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0 &&
+                      k::qsa_real_shapes().n_head == 8 * k::qsa_real_shapes().n_head_kv;
 #if defined(_WIN32)
         _putenv_s("STRATA_HIP_WMMA", "1");
+        _putenv_s("STRATA_HIP_WMMA_FP16_KV", "1");
 #else
         setenv("STRATA_HIP_WMMA", "1", 1);
+        setenv("STRATA_HIP_WMMA_FP16_KV", "1", 1);
 #endif
     }
 #else
@@ -531,6 +550,12 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
     fails += run(1, ctx, nq, reps);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (fp16_gfx1201) {
+        fails += run(0, ctx, nq, reps);
+        fails += run(0, 1500, std::min<int64_t>(nq, 256), reps);
+    }
+#endif
 #if !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(0, 1500, std::min<int64_t>(nq, 1500), reps);
