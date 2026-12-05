@@ -200,6 +200,13 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.
+#if defined(STRATA_USE_HIP)
+// Build the GPU hit plan while publishing exactly the same CPU inputs as doorbell_publish_res.
+void resident_hits_plan_publish(const int32_t* ids, int n, int k, const int32_t* res, int experts,
+                                const uint8_t* cache, const unsigned long long* offsets, long long blob,
+                                int32_t* plan, long long capacity, const float* x, float* host_x, int floats,
+                                int32_t* host_ids, uint32_t* ticket, uint32_t step, void* stream);
+#endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
