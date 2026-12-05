@@ -2200,6 +2200,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        static const bool q8_pairs = env_on("STRATA_HIP_Q8_PROJ_PAIR");
+#endif
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         // --draft-tap block-input: the tensor this layer's attention reads, after the hyper-connection mix and per-stream norm (gr_read
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
@@ -2377,6 +2380,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               N == 2048 && C == 8192 && ZV == 4096 && wqkv->native_type == 13 && wg->native_type == 13;
                 if (paired_qkvz) native_q5_k_gdn_qkvz(wqkv->native_data, wg->native_data, xq_,
                                                       qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, cs);
+#if !defined(STRATA_HIP_GFX906)
+                else if (!side_proj && !br && !prof_on_ && !batch_rec_ && N == 2048 &&
+                         wqkv->native_type == 8 && wg->native_type == 8 && q8_pairs)
+                    paired_qkvz = native_q8_projection_pair(wqkv->native_data, (int)C, qkv + (size_t)tb*C,
+                            wg->native_data, (int)ZV, z_ + (size_t)tb*ZV, xq_, n, cs);
+#endif
 #endif
 #ifdef STRATA_WITH_LOOP
                 if (!gdn_side_proj && !paired_qkvz) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
@@ -2969,8 +2978,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const bool paired_kv = q8_pairs && !prof_on_ && !batch_rec_ && N == 2048 &&
+                        wk->native_type == 8 && wv->native_type == 8 &&
+                        native_q8_projection_pair(wk->native_data, (int)(NKV*HD), kcur_+tb*NKV*HD,
+                                wv->native_data, (int)(NKV*HD), vcur_+tb*NKV*HD, xq_, n, cs);
+                if (!paired_kv)
+#endif
+                {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
