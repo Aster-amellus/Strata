@@ -153,11 +153,11 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
     }
     output4[c4] = sum;
 }
-template<bool MappedMisses = false>
+template<bool MappedMisses = false, bool WaitHost = false>
 __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4_,
                                       const int32_t* dst_, const int32_t* count_,
                                       const float* weights_, const float4* shared4_,
-                                      float4* output4_, int64_t n4) {
+                                      float4* output4_, int64_t n4, const volatile uint32_t* flag=nullptr, uint32_t ticket=0, bool skip_hot=false) {
     pdl_trigger();
     pdl_wait();
     const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
@@ -168,6 +168,16 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
     float4* STRATA_PDL_RESTRICT output4 = output4_;
     const int64_t tk = blockIdx.y;
+    // All hits read only VRAM. Distinct per-layer IDs let the host retire those notifications in order.
+#if defined(__HIPCC__)
+    if constexpr (WaitHost) {
+        if (threadIdx.x == 0 && !(skip_hot && *count == (int)gridDim.y * KU)) {
+            while (*flag < ticket) { __builtin_amdgcn_s_sleep(1); }
+            __threadfence_system();
+        }
+        __syncthreads();
+    }
+#endif
     __shared__ int hit_mask;
     if (threadIdx.x == 0) hit_mask = 0;
     __syncthreads();
@@ -267,14 +277,23 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
-    launch_pdl(combine_k10_vec4_hits<false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+    launch_pdl(combine_k10_vec4_hits<false,false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
                static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                reinterpret_cast<const float4*>(hits), dst, count, weights, reinterpret_cast<const float4*>(shared),
-               reinterpret_cast<float4*>(output), n4);
+               reinterpret_cast<float4*>(output), n4, static_cast<const volatile uint32_t*>(nullptr), uint32_t(0), false);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 #if defined(STRATA_USE_HIP)
+void iq3_mapped_window(const float* misses,const float* hits,const int32_t* dst,const int32_t* cnt,
+                       const float* w,const float* sh,float* out,int64_t dim,int nt,const uint32_t* flag,uint32_t ticket,bool skip,void* stream) {
+    const int64_t n4=dim/4;
+    combine_k10_vec4_hits<true,true><<<dim3((unsigned)((n4+127)/128),(unsigned)nt),128,0,static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(misses),reinterpret_cast<const float4*>(hits),dst,cnt,w,
+        reinterpret_cast<const float4*>(sh),reinterpret_cast<float4*>(out),n4,flag,ticket,skip);
+    const auto e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
 void native_moe_combine_mapped_row(const float* misses, const float* hits, const int32_t* dst, const int32_t* count,
                                    const float* weights, const float* shared, float* output, int64_t n_embd, void* stream) {
     const int64_t n4 = n_embd / 4;
