@@ -85,6 +85,9 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// Two Q8_0 projections with the same 2048-column input. Zero temporary output or weight copies.
+bool native_q8_projection_pair(const void* wa, int rows_a, float* ya, const void* wb, int rows_b,
+                               float* yb, const void* xq, int n_tok, void* stream);
 // Q6_K shared expert, one 2048-wide token, 512 hidden rows. hq can reuse xq once both inputs are consumed.
 bool native_shared_q6_one(const void* wg, const void* wu, const void* wd, const float* x, const void* xq,
                           const uint16_t* scalar_weights, float* gate, float* up, float* raw_gate,

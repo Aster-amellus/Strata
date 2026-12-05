@@ -3864,15 +3864,25 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 namespace {
 // Preserve the four logical warp sums of the exact kernel. One physical wave owns a row;
 // its lanes combine their four partials locally without a workgroup barrier.
-template <int COLS, int K>
+template <int COLS, int K, bool Pair = false>
 __global__ void __launch_bounds__(128) q8_wave_row(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                                    float* __restrict__ y, int rows) {
+                                                    float* __restrict__ y, int rows, const Q80Block* second_weight = nullptr,
+                                                    float* second_out = nullptr, int second_rows = 0) {
     using F = SmallTraits<Q80Block, 8>;
     constexpr int blocks = K / 32;
     constexpr int groups = blocks < F::BPI ? blocks / (WARP / F::T) : WARPS;
     static_assert(blocks % (WARP / F::T) == 0);
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    // PERF: a single dispatch for two projections avoids the launch between them without changing either reduction.
+    if constexpr (Pair) {
+        if (row >= rows) {
+            row -= rows;
+            rows = second_rows;
+            w = second_weight;
+            y = second_out;
+        }
+    }
     if (row >= rows) return;
     float total[COLS] = {};
     const int qs = F::kqs(lane);
@@ -3906,6 +3916,25 @@ void q8_wave_columns(const Q80Block* w, const Q81Block* x, float* y, int rows, i
     }
 }
 }  // namespace
+bool native_q8_projection_pair(const void* wa, int rows_a, float* ya, const void* wb, int rows_b,
+                               float* yb, const void* xq, int n_tok, void* stream) {
+    if (!g_multi_exact || n_tok < 1 || n_tok > 4 || rows_a <= 0 || rows_b <= 0 ||
+        (rows_a & 3) || (rows_b & 3) || dev_class() != 1) return false;
+    const unsigned blocks = (unsigned)(rows_a + rows_b) / 4;
+    auto launch = [&](auto cols) {
+        q8_wave_row<decltype(cols)::value, 2048, true><<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                static_cast<const Q80Block*>(wa), static_cast<const Q81Block*>(xq), ya, rows_a,
+                static_cast<const Q80Block*>(wb), yb, rows_b);
+    };
+    switch (n_tok) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+    }
+    launch_check();
+    return true;
+}
 #endif
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
