@@ -146,7 +146,23 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 }  // namespace strata::metal_engine
 #endif
 
+namespace strata::kernels {
+void iq3_mapped_window(const float*, const float*, const int32_t*, const int32_t*, const float*, const float*, float*,
+                       int64_t, int, const uint32_t*, uint32_t, bool, void*);
+}
 namespace strata::core {
+
+static int iq3_handoff() {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const int mode = [] { const char* e=std::getenv("STRATA_IQ3_HANDOFF"); return e ? std::atoi(e) : 0; }();
+    return mode;
+#else
+    return 0;
+#endif
+}
+static size_t iq3_id_offset(int64_t l, int max_t, int k, bool peer_bound) {
+    return !peer_bound && iq3_handoff() >= 2 ? (size_t)l * max_t * k : 0;
+}
 namespace {
 
 constexpr float EPS = 1e-6f;
@@ -1157,7 +1173,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
+              mapped(T * K * 4 * (iq3_handoff() >= 2 ? g.n_layers : 1), (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
@@ -3476,38 +3492,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
-            if (dev_hits)
-                resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
-            else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
-                resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                              hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                              plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
 #ifdef STRATA_WITH_LOOP
-                              (uint32_t) ((int64_t) sidx * G + grp + 1), cs, nullptr, peer_autonomous_);
+            const uint32_t local_ticket=uint32_t((int64_t)sidx*G+grp+1);
 #else
-                              (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
+            const uint32_t local_ticket=uint32_t((l-lb_)*G+grp+1);
 #endif
+            {
+                if (dev_hits)
+                    resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
+                    resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                  hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                  plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
+                                  local_ticket, cs, nullptr, peer_autonomous_);
 #if defined(STRATA_USE_HIP)
-            if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
-                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-#ifdef STRATA_WITH_LOOP
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((int64_t) sidx * G + grp + 1), cs);
-#else
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
+                    doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                           m_ids_ + iq3_id_offset(l,max_t_,K,peer_ && peer_->valid()) + tb * K, m_w_ + tb * K, m_seq_, local_ticket, cs);
+                else
 #endif
-            else
-#endif
-            // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
-            // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
-                doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                 m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
-                const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
-                doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
-                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
+                // whatever the device's residency table says (pipelined windows)
+                if (remote_opt_ || always_publish_)
+                    doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                     m_ids_ + iq3_id_offset(l,max_t_,K,peer_ && peer_->valid()) + tb * K, m_w_ + tb * K, m_seq_, cs);
+                else {
+                    const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+                    doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                         m_x_ + tb * N, m_ids_ + iq3_id_offset(l,max_t_,K,peer_ && peer_->valid()) + tb * K, m_seq_, cs);
+                }
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -3667,6 +3682,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool hits_in_combine = false;
 #if defined(STRATA_USE_HIP)
         const float* mapped_misses = nullptr;
+        bool iq3_window = false;
 #endif
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
@@ -3709,7 +3725,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* v = std::getenv("STRATA_HIP_MAPPED_COMBINE");
                 return v && std::strcmp(v, "1") == 0;
             }();
-            if (direct_rows && n == 1 && G == 1 && N == 2048 && K == 8 && !prof_on_ && !remote_opt_ &&
+            if (iq3_handoff() && direct_rows && n >= 1 && n <= 8 && G == 1 && N == 2048 && K == 8 && !prof_on_ &&
+                !remote_opt_ && !always_publish_ && !g_doorbell_store && !batch_rec_ && !adapt_gate_ && !next_ && lb_ == 0 &&
+                le_ == g.n_layers && !(peer_ && peer_->valid()) && !sg_gated_[grp] && dec_batch && m_bal_ == nullptr && native_moe_combine_enabled() &&
+                native_moe_combine_hits_supported(m_ymiss_,shared_,bo_,N,K,n)) {
+                iq3_window = true;
+                mapped_misses = m_ymiss_ + (size_t)tb * K * N;
+            } else if (direct_rows && n == 1 && G == 1 && N == 2048 && K == 8 && !prof_on_ && !remote_opt_ &&
                 !sg_gated_[grp] && dec_batch && m_bal_ == nullptr && native_moe_combine_enabled() &&
                 native_moe_combine_hits_supported(m_ymiss_, shared_, bo_, N, K, n)) {
                 // PERF: The device hit plan already identifies the source of each expert row. Skip the
@@ -3840,7 +3862,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_USE_HIP)
         if (mapped_misses != nullptr) {
             try {
-                native_moe_combine_mapped_row(mapped_misses, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                if (iq3_window)
+                    iq3_mapped_window(mapped_misses,hit_out,p_dst,p_counts+1,w_+tb*K,shared_+tb*N,bo_+tb*N,N,n,m_flag_,ring,iq3_handoff()>=2 && l>1,cs);
+                else native_moe_combine_mapped_row(mapped_misses, hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                               shared_ + tb * N, bo_ + tb * N, N, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
@@ -5262,7 +5286,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + iq3_id_offset(l,max_t_,ss.k,peer_ && peer_->valid()) + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
@@ -6981,7 +7005,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        if (pool != nullptr) pool(user, h_x_, h_ids_ + iq3_id_offset(l,max_t_,ss_->k,peer_ && peer_->valid()), S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7293,7 +7317,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (pool != nullptr) pool(user, h_x_, h_ids_ + iq3_id_offset(lb_ + k,max_t_,ss_->k,peer_ && peer_->valid()), S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7705,7 +7729,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + iq3_id_offset(l,max_t_,ss.k,peer_ && peer_->valid()) + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
