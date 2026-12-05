@@ -7093,7 +7093,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int64_t i8_experts = (int64_t) order.size() + (int64_t) order_peer.size();
                             const int64_t i8_rows = rows_local + rows_peer;
                             const int64_t i8_groups = (i8_experts + MMQ_GROUP - 1) / MMQ_GROUP;
-                            const bool i8_same = i8_L.up_off == f.up_off && i8_L.down_off == f.down_off && i8_L.bytes == f.bytes && f.n_embd == N && f.n_ff == kFF;
+                            // Optional Q3 mixed policy: preserve the FP16 expert path on short chunks.
+                            static const int short_q3 = [] { const char* v = std::getenv("STRATA_HIP_IQ3_MIN_T"); return v ? std::atoi(v) : 0; }();
+                            const bool iq3_format = (f.gu_type == 18 && f.d_type == 21) || (f.gu_type == 21 && f.d_type == 23) || (f.gu_type == 23 && f.d_type == 12);
+                            const bool i8_same = (!iq3_format || (int64_t)T >= short_q3) && i8_L.up_off == f.up_off && i8_L.down_off == f.down_off && i8_L.bytes == f.bytes && f.n_embd == N && f.n_ff == kFF;
                             // The few-rows route (i8_expert_rule.hpp): with it, the size floor of the int8 kernel (256 entries a group) gives way to the crossing; a layer
                             // under it (average rows per expert, over the experts that have rows) runs on the grouped kernels in the same groups, from it up on the int8
                             // kernel.  A pair the grouped kernels do not have, or a group whose scratch would not fit the layer's GU rows, keeps the floor.

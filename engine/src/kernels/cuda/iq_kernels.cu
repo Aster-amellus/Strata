@@ -7347,6 +7347,11 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+static bool iq3_pair(const NativeExpertLayout& L) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HIP_IQ3_TEST"); return v && v[0] == '1'; }();
+    return on && L.n_embd == 2048 && L.n_ff == 512 && std::strncmp(i8_device_gcn(), "gfx1201", 7) == 0 &&
+        ((L.gu_type == 18 && L.d_type == 21) || (L.gu_type == 21 && L.d_type == 23) || (L.gu_type == 23 && L.d_type == 12));
+}
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
@@ -7356,10 +7361,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && (i8_d_type(L.d_type) || iq3_pair(L)) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #else
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && (i8_d_type(L.d_type) || iq3_pair(L)) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #endif
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -7396,7 +7401,7 @@ namespace {
 int i8_wmma12_mode(const NativeExpertLayout& L) {
     const int mode = i8_env_int("STRATA_I8_WMMA12", 0);
     if ((mode != 1 && mode != 2) || L.n_embd != 2048 || L.n_ff != 512 ||
-        (L.gu_type != 12 && L.gu_type != 13 && L.gu_type != 23) || (L.d_type != 13 && L.d_type != 14)) return 0;
+        (!iq3_pair(L) && ((L.gu_type != 12 && L.gu_type != 13 && L.gu_type != 23) || (L.d_type != 13 && L.d_type != 14)))) return 0;
     return std::strncmp(i8_device_gcn(), "gfx1201", 7) == 0 ? mode : 0;
 }
 
@@ -7429,11 +7434,16 @@ bool i8_run_inline(const NativeExpertLayout& L, const void* blobs, const void* s
     auto* xq = static_cast<const block_q8_1*>(x);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (L.gu_type) {
+        case 18: i8_launch_inline<18, true, TM>(group, L, tok, xq, hq, out, s); break;
+        case 21: i8_launch_inline<21, true, TM>(group, L, tok, xq, hq, out, s); break;
         case 12: i8_launch_inline<12, true, TM>(group, L, tok, xq, hq, out, s); break;
         case 13: i8_launch_inline<13, true, TM>(group, L, tok, xq, hq, out, s); break;
         case 23: i8_launch_inline<23, true, TM>(group, L, tok, xq, hq, out, s); break;
     }
-    if (L.d_type == 13) i8_launch_inline<13, false, TM>(group, L, dst, hq, nullptr, out, s);
+    if (L.d_type == 21) i8_launch_inline<21, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 23) i8_launch_inline<23, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 12) i8_launch_inline<12, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 13) i8_launch_inline<13, false, TM>(group, L, dst, hq, nullptr, out, s);
     else i8_launch_inline<14, false, TM>(group, L, dst, hq, nullptr, out, s);
     return true;
 }
@@ -7546,7 +7556,10 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
-    if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
+    if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
+    else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);
+    else if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);

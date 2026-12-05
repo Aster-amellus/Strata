@@ -1288,7 +1288,7 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
 #if defined(__HIPCC__)
-    if constexpr (TM == 2 && !GG && (T == 12 || T == 13 || T == 14 || T == 23)) {
+    if constexpr (TM == 2 && !GG && (T == 18 || T == 21 || T == 12 || T == 13 || T == 14 || T == 23)) {
         if (a.wmma12) {
             i8_kernel<T, GU, 2, false, false, true><<<grid, I8_NT, smem, s>>>(
                 a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, GU ? a.ent_tok : a.ent_dst,
@@ -1345,10 +1345,10 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
                      gu == 19 ? i8_sm<19>(tm, gg) : gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
                      gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
 #ifdef STRATA_Q4_OPT
-    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+    const size_t b = dt == 21 ? i8_sm<21>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
                      dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
 #else
-    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+    const size_t b = dt == 21 ? i8_sm<21>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
                      dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
 #endif
     return a > b ? a : b;
