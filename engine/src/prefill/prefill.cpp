@@ -5888,6 +5888,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
+#if defined(STRATA_USE_HIP)
+                    static const bool prepare_frag = [] {
+                        const char* e = std::getenv("STRATA_HIP_SEL_WAVEPACK");
+                        const char* w = std::getenv("STRATA_SELECT_WMMA");
+                        return e && std::strcmp(e,"1")==0 && w && *w && *w!='0' && !std::getenv("STRATA_SELECT_OLD");
+                    }();
+                    static const int64_t packed_min = [] {
+                        const char* e=std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
+                        return e?std::max<int64_t>(0,std::atoll(e)):0;
+                    }();
+                    // PERF: the 200k gfx1201 scorer went from 4.17 s to 2.76 s including packing.
+                    // The attention output buffer is free until selection finishes on this stream.
+                    const bool prepared = prepare_frag && !tp_on && s.idx_dim==128 && s.idx_n_head==4 && s.idx_block==4 &&
+                        m.sel_batch%16==0 && tp_nbid>512 && (tp_nbid+1)*4>=packed_min &&
+                        strata::kernels::qsa_pack_score_fragments(st.idx_pooled,m.q_idx,T,tp_nbid,m.attn,tp_bytes,cs);
+#endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -5903,6 +5919,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                   strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
+#endif
+#if defined(STRATA_USE_HIP)
+                        if (prepared && active*4>=packed_min) {
+                            strata::kernels::qsa_score_packed_fragments(m.attn,st.idx_dead,m.q_idx+t0*kIdxQW,steps0,nb,T,t0,
+                                                                m.max_blocks,active,m.sel_scores,cs);
+                            tp_call=true;
+                        }
 #endif
                         if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,

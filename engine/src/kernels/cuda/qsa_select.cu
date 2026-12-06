@@ -1,3 +1,4 @@
+#include <stdexcept>
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -913,6 +914,9 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
         }
     }
 }
+
+
+#include "qsa_wavepacked.cuh"
 
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
@@ -3397,6 +3401,45 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+#if defined(__HIPCC__)
+bool qsa_pack_score_fragments(const float *pooled, const float *q, int nq,
+                           int rows, float *buf, size_t bytes, void *stream) {
+  const int qt = (nq + 15) / 16, kt = (rows + 15) / 16;
+  if (rows <= 0 || (size_t)(qt * 4 + kt) * 8 * 32 * 48 > bytes)
+    return false;
+  static strata::core::PerDeviceFlag<> gfx;
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess || !gfx.get(dev, [](int id) {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, id) == cudaSuccess &&
+               !std::strncmp(p.gcnArchName, "gfx1201", 7);
+      }))
+    return false;
+  pack_selector_wave<<<qt * 4 + kt, 256, 0, (cudaStream_t)stream>>>(
+      q, pooled, nq, rows, qt, kt, reinterpret_cast<uint4 *>(buf));
+  if (auto e = cudaGetLastError(); e != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(e));
+  return true;
+}
+void qsa_score_packed_fragments(const float *buf, const float *dead, const float *q,
+                         const int32_t *steps, int nq, int all, int q0,
+                         int64_t stride, int64_t reach, float *scores,
+                         void *stream) {
+  const auto *p = reinterpret_cast<const uint4 *>(buf);
+  const float *keys = reinterpret_cast<const float *>(
+      p + ((size_t(all) + 15) / 16) * 8 * 4 * 3 * 32);
+  const float *queries =
+      reinterpret_cast<const float *>(p + ((size_t)q0 / 16) * 8 * 4 * 3 * 32);
+  const int step = 4 * WITER * 16;
+  block_scores_wavepacked<<<dim3((reach + step - 1) / step, (nq + 15) / 16),
+                            128, 0, (cudaStream_t)stream>>>(
+      keys, queries, steps, nq, stride, reach, scores);
+  block_scores_tail_kernel<<<nq, 32, 0, (cudaStream_t)stream>>>(dead, q, steps,
+                                                                stride, scores);
+  if (auto e = cudaGetLastError(); e != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(e));
+}
+#endif
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
