@@ -313,6 +313,14 @@ bool ple_copy_stream_on() {
     return on;
 }
 }  // namespace
+namespace {
+} // namespace
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+namespace strata::prefill {
+void combine_write_norm(int,const float*,const int*,const float*,const float*,const float*,float*,const float*,const float*,float,float*,uint16_t*,uint16_t*,int,int,bool,void*);
+static int hip_combine_mode() {static const int mode=[] {const char* e=std::getenv("STRATA_HIP_COMBINE_NORM");return e?std::atoi(e):0;}();return mode;}
+}
+#endif
 namespace strata::prefill {
 namespace {
 
@@ -5477,7 +5485,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
 #endif
             for (int half = 0; half < 2; ++half) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 bool moe_combine_deferred = false;
 #endif
                 if (kva_moe_only && half == 1) {
@@ -8388,7 +8396,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
                     const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
                     bool combine_deferred = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
                     {
 #ifdef STRATA_WITH_LOOP
                         const bool next_ex_m = (sidx + 1 < loop_plan.size());
@@ -8416,8 +8424,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
+#if defined(STRATA_USE_HIP)
+                        const bool combine_switch = hip_combine_mode() && N==2048 && K==8 && HC==4 && !m.f16_io;
+#else
+                        const bool combine_switch = pf_fuse_combine_write_on();
+#endif
                         combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && !dm16_used &&
-                                           !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
+                                           !m.xn16_lo && xn16_safe && combine_switch && T >= 64 && fuse_m;
                     }
 #endif
                     if (!combine_deferred) {
@@ -8458,7 +8471,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata dbg: layer %lld: non-finite shared %lld sg %lld w %lld\n", (long long) l, (long long) bsh, (long long) bsg, (long long) bw);
                         }
                     }
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     moe_combine_deferred = combine_deferred;
 #endif
                 }
@@ -8555,7 +8568,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     normed = true;
                 } else if (wnn) {
                     bool wrote = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (half==1 && moe_combine_deferred) {
+                        combine_write_norm(hip_combine_mode(),m.Dm,m.slot_dev,m.w,m.shared,m.sg,m.R,inj_cur,
+                                           (const float*)wnn->data,EPS,m.grs,m.xn16,m.xn16_lo,ldx,T,xf16,m.cs);
+                        wrote=true;
+                    }
+#elif !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (half == 1 && moe_combine_deferred) {
                         if (win) {
                             wrote = gr_combine_f32_write_norm_rs_inject(
