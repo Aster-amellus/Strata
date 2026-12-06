@@ -489,14 +489,14 @@ __device__ __forceinline__ const uint32_t* i8_grid_src() {
 // GG (TUNE-0216, Volta): the codebook grid is read from global memory (L1-cached) instead of being staged in shared memory, so that a tile of a big-grid format
 // (IQ2_S 8 KB, IQ2_XS 4 KB, IQ1_M 8 KB) fits two blocks into a Volta multiprocessor's 96 KB.  The same grid words are read: the output is bit-identical.
 __host__ __device__ constexpr bool i8_gg_type(int t) { return i8_grid_words(t) > 512; }
-template <int T, int TM, bool GG = false>
+template <int T, int TM, bool GG = false, int Stages = 2>
 struct I8Smem {
     static constexpr int BM = 16 * TM;
     static constexpr int GW = GG ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int SZ_W = 64 * I8_LD, SZ_A = BM * I8_LD, SZ_R = 64 * I8_RS, SZ_D = BM * 4, SZ_S = i8_min_type(T) ? BM * 4 : 0;   // SZ_S: the activation sums of the minimum formats
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
-                         total = (o_s + 2 * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + Stages * SZ_W, o_r = o_a + Stages * SZ_A, o_d = o_r + Stages * SZ_R, o_s = o_d + Stages * SZ_D, o_src = o_s + Stages * SZ_S,
+                         total = (o_s + Stages * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
@@ -563,33 +563,47 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
 // PERF: RDNA4 ISA §7.12 (Wave32) places eight entries at one feature in each accumulator lane.
 // A wave computes a 16-feature x 16-entry tile. Keep a separate
 // integer dot for each GGUF scale block, so the floating accumulation order is unchanged.
-template<int T>
+// PERF: keep the same integer dots and ordered FMAs. Each 32-code weight
+// fragment and its scales feed both token panels before the next block.
+template<int T, int TM>
 __device__ __forceinline__ void i8_wmma12_stage(const uint32_t* W, const uint32_t* A, const uint32_t* R,
-                                                const float* D, const float* S, int first_entry, int weight_row,
-                                                float (&acc)[8]) {
+                                                const float* D, const float* S, int first, int wr, int nv,
+                                                float (&acc)[TM / 2][8]) {
 #if defined(__gfx1201__)
-    using Fragment = int __attribute__((ext_vector_type(2)));
+    using Frag = int __attribute__((ext_vector_type(2)));
     using Dot = int __attribute__((ext_vector_type(8)));
-    const int lane = threadIdx.x & 31, high = lane >> 4;
-    const auto* ax = A + (first_entry + (lane & 15)) * I8_LD + 2 * high;
-    const auto* wt = W + weight_row * I8_LD + 2 * high;
+    using Stats = float __attribute__((ext_vector_type(4)));
+    const int lane = threadIdx.x & 31, hi = lane >> 4;
+    const uint32_t* w = W + wr * I8_LD + 2 * hi;
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk) {
-        const uint4 scale = *reinterpret_cast<const uint4*>(R + weight_row * I8_RS + 4 * blk);
-        const auto a0 = *reinterpret_cast<const Fragment*>(ax + 8 * blk);
-        const auto w0 = *reinterpret_cast<const Fragment*>(wt + 8 * blk);
-        const auto a1 = *reinterpret_cast<const Fragment*>(ax + 8 * blk + 4);
-        const auto w1 = *reinterpret_cast<const Fragment*>(wt + 8 * blk + 4);
-        const Dot lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, w0, Dot{}, false);
-        const Dot hi = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, w1,
-                                                                        i8_two_scales(T) ? Dot{} : lo, false);
+        const uint4 scale = *reinterpret_cast<const uint4*>(R + wr * I8_RS + 4 * blk);
+        const Frag w0 = *reinterpret_cast<const Frag*>(w + blk * 8);
+        const Frag w1 = *reinterpret_cast<const Frag*>(w + blk * 8 + 4);
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const int entry = first_entry + 8 * high + v;
-            int dot = hi[v] * (int) scale.x;
-            if constexpr (i8_two_scales(T)) dot = lo[v] * (int) scale.x + hi[v] * (int) scale.y;
-            acc[v] = fmaf((float) dot, __uint_as_float(scale.z) * D[4 * entry + blk], acc[v]);
-            if constexpr (i8_min_type(T)) acc[v] = fmaf(__uint_as_float(scale.w), S[4 * entry + blk], acc[v]);
+        for (int p = 0; p < TM/2; ++p) {
+            const int start = first + p*32;
+            if (start >= nv) continue;
+            const uint32_t* a = A + (start + (lane & 15)) * I8_LD + 2 * hi + blk*8;
+            const Dot lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, *reinterpret_cast<const Frag*>(a),
+                                                                             true, w0, Dot{}, false);
+            const Dot both = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, *reinterpret_cast<const Frag*>(a+4),
+                                                                              true, w1, i8_two_scales(T) ? Dot{} : lo, false);
+            const int e = blk * (TM*16) + start + 8 * hi;
+#pragma unroll
+            for (int part=0; part<2; ++part) {
+                const Stats x = *reinterpret_cast<const Stats*>(D+e+part*4);
+                Stats sum{};
+                if constexpr (i8_min_type(T)) sum = *reinterpret_cast<const Stats*>(S+e+part*4);
+#pragma unroll
+                for (int k=0; k<4; ++k) {
+                    const int v = part*4+k;
+                    int dot = both[v]*(int)scale.x;
+                    if constexpr (i8_two_scales(T)) dot = lo[v]*(int)scale.x + both[v]*(int)scale.y;
+                    acc[p][v] = fmaf((float)dot, __uint_as_float(scale.z)*x[k], acc[p][v]);
+                    if constexpr (i8_min_type(T)) acc[p][v] = fmaf(__uint_as_float(scale.w), sum[k], acc[p][v]);
+                }
+            }
         }
     }
 #else
@@ -617,7 +631,7 @@ __global__ void __launch_bounds__(I8_NT)
 i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
-    using SM = I8Smem<T, TM, GG>;
+    using SM = I8Smem<T, TM, GG, WMMA12 ? 1 : 2>;
     constexpr int BM = SM::BM;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
@@ -711,6 +725,11 @@ i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int
         a_vo = (uint32_t) ((size_t) (src >= 0 ? src : 0) * (size_t) ((K / 32) * 36) + (size_t) (tid & 3) * 36);
     }
 
+    uint32_t second_offset=0;
+    if constexpr (WMMA12 && TM==8) {
+        const int src=s_src((tid>>2)+64);
+        second_offset=(uint32_t)((size_t)(src<0?0:src)*(K/32)*36+(tid&3)*36);
+    }
     auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) { i8_load<T>(blob, woff, st, r); };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];
@@ -724,24 +743,24 @@ i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
         *(uint4*) (s_r + b * SM::SZ_R + wr * I8_RS + wp * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
     };
-    auto load_a = [&](int st, uint32_t (&ar)[9]) {
+    auto load_a = [&](int st, uint32_t (&ar)[9], int panel=0) {
         if (a_thr) {
-            I8P p = abase + (size_t) st * 144 + a_vo;
+            I8P p = abase + (size_t) st * 144 + (panel?second_offset:a_vo);
 #pragma unroll
             for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
         }
     };
-    auto store_a = [&](int b, const uint32_t (&ar)[9]) {
+    auto store_a = [&](int b, const uint32_t (&ar)[9], int panel=0) {
         if (a_thr) {
-            uint4* d = (uint4*) (s_a + b * SM::SZ_A + (tid >> 2) * I8_LD + (tid & 3) * 8);
+            uint4* d = (uint4*) (s_a + b * SM::SZ_A + ((tid >> 2)+panel*64) * I8_LD + (tid & 3) * 8);
             d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
             d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
-            s_ad[b * SM::SZ_D + tid] = __uint_as_float(ar[0]);
+            s_ad[b * SM::SZ_D + (WMMA12 ? (tid & 3)*BM + (tid >> 2)+panel*64 : tid)] = __uint_as_float(ar[0]);
             if constexpr (i8_min_type(T)) {   // d_x * the sum of the block's 32 codes (exact integer sum, then one float multiply)
                 int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
 #pragma unroll
                 for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
-                s_as[b * SM::SZ_D + tid] = __uint_as_float(ar[0]) * (float) sum;
+                s_as[b * SM::SZ_D + (WMMA12 ? (tid & 3)*BM + (tid >> 2)+panel*64 : tid)] = __uint_as_float(ar[0]) * (float) sum;
             }
         }
     };
@@ -757,21 +776,23 @@ i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int
     float matrix_acc[WMMA12 ? TM / 2 : 1][8] = {};
     const int first_entry = (tid >> 7) * 16;
     const int weight_row = 16 * ((tid >> 5) & 3) + tx;
-    uint32_t wraw[I8NR<T>], ar[9];
+    uint32_t wraw[I8NR<T>], ar[9], ar2[9]={};
 #pragma unroll
     for (int k = 0; k < 9; ++k) ar[k] = 0;
     load_w(0, wraw);
     if (bisect == 4) { if (wraw[0] == 0x12345678u) out[0] = 0.0f; return; }
     load_a(0, ar);
+    if constexpr(WMMA12 && TM==8) load_a(0, ar2, 1);
     if (bisect == 5) { if (wraw[0] + ar[0] == 0x12345678u) out[0] = 0.0f; return; }
     store_w(0, 0, wraw);
     if (bisect == 6) return;
     store_a(0, ar);
+    if constexpr(WMMA12 && TM==8) store_a(0, ar2, 1);
     __syncthreads();
     if (bisect == 7) return;
     for (int st = 0; st < ns; ++st) {
-        const int b = st & 1;
-        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+        const int b = WMMA12 ? 0 : (st & 1);
+        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); if constexpr(WMMA12 && TM==8) load_a(st+1,ar2,1); }
         const uint32_t* const W = s_w + b * SM::SZ_W;
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
@@ -779,12 +800,8 @@ i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int
         const float* const Sb = s_as + b * SM::SZ_D;   // (the minimum formats' activation sums; unused otherwise)
 #if defined(__HIPCC__)
         if constexpr (WMMA12) {
-            static_assert((TM == 2 || TM == 4) && !NR);
-#pragma unroll
-            for (int panel = 0; panel < TM / 2; ++panel) {
-                const int row = first_entry + panel * 32;
-                if (row < nv) i8_wmma12_stage<T>(W, Ab, Rb, Db, Sb, row, weight_row, matrix_acc[panel]);
-            }
+            static_assert((TM == 2 || TM == 4 || TM==8) && !NR);
+            i8_wmma12_stage<T,TM>(W, Ab, Rb, Db, Sb, first_entry, weight_row, nv, matrix_acc);
         } else
 #endif
         if constexpr (NR) {
@@ -859,14 +876,34 @@ i8_kernel(const Groups grp_ptr, const int32_t* __restrict__ grp_start, const int
             }
         }
         }
-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        if (st + 1 < ns) {
+            // PERF: a single LDS stage fits two 64-token blocks per WGP. The raw operands for
+            // the next stage are already in registers; wait for all eight waves before reuse.
+            if constexpr (WMMA12) __syncthreads();
+            store_w(WMMA12 ? 0 : (b ^ 1), st + 1, wraw);
+            store_a(WMMA12 ? 0 : (b ^ 1), ar);
+            if constexpr(WMMA12 && TM==8) store_a(0,ar2,1);
+        }
         __syncthreads();
     }
 
+    // PERF: down has no cross-feature reduction. Its fragment already spans
+    // consecutive output features, so scatter to the destination row directly.
+    if constexpr (WMMA12 && !GU) {
+#pragma unroll
+        for (int panel=0; panel<TM/2; ++panel) {
+#pragma unroll
+            for (int v=0; v<8; ++v) {
+                const int e=e_lo+panel*32+first_entry+8*((tid >> 4)&1)+v;
+                if (e<e_hi) out[(size_t)ent_idx[e]*L.n_embd+feature_tile*64+weight_row]=matrix_acc[panel][v];
+            }
+        }
+        return;
+    }
     // The matrix fragment has eight entries at one output feature per lane.
     // Reuse the dead weight stage to feed the existing fused gate/up and down epilogues.
     if constexpr (WMMA12) {
-        static_assert(2 * SM::SZ_W >= BM * 64);
+        static_assert(SM::total-SM::o_w >= BM*64);
         float* exchanged = reinterpret_cast<float*>(s_w);
 #pragma unroll
         for (int panel = 0; panel < TM / 2; ++panel)
@@ -1290,10 +1327,10 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
 #if defined(__HIPCC__)
     if constexpr (TM == 2 && !GG && (T == 18 || T == 21 || T == 12 || T == 13 || T == 14 || T == 23)) {
         if (a.wmma12) {
-            i8_kernel<T, GU, 2, false, false, true><<<grid, I8_NT, smem, s>>>(
+            i8_kernel<T, GU, 2, false, false, true><<<grid, I8_NT, (I8Smem<T, TM, GG, 1>::bytes), s>>>(
                 a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, GU ? a.ent_tok : a.ent_dst,
                 GU ? a.x : a.hq, GU ? a.hq : nullptr, a.out, a.L, a.bisect);
-            i8_note_launch(GU, TM, (I8Smem<T, TM, GG>::bytes));
+            i8_note_launch(GU, TM, (I8Smem<T, TM, GG, 1>::bytes));
             return;
         }
     }
@@ -1345,7 +1382,7 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
                      gu == 19 ? i8_sm<19>(tm, gg) : gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
                      gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
 #ifdef STRATA_Q4_OPT
-    const size_t b = dt == 21 ? i8_sm<21>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+    const size_t b = dt == 21 ? i8_sm<21>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
                      dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
 #else
     const size_t b = dt == 21 ? i8_sm<21>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
