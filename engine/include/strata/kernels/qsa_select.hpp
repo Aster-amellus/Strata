@@ -20,9 +20,23 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
+
+#if defined(STRATA_USE_HIP)
+/// Prepare WMMA operands for gfx1201 using caller-owned, 16-byte-aligned scratch.
+/// Returns false on other devices or insufficient space. Reuse the scratch on the
+/// same stream until all query batches have been scored.
+bool qsa_pack_score_fragments(const float* keys, const float* queries, int n_queries, int n_keys,
+                              float* scratch, size_t bytes, void* stream);
+/// Score a subrange of the prepared queries (first_query is a multiple of 16).
+/// raw_queries and dead_key retain the reference tail-block arithmetic.
+void qsa_score_packed_fragments(const float* scratch, const float* dead_key, const float* raw_queries,
+                                const int32_t* steps, int count, int n_queries, int first_query,
+                                int64_t stride, int64_t reach, float* scores, void* stream);
+#endif
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
