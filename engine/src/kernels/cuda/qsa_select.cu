@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
@@ -1895,11 +1896,19 @@ block_topk_wide_v2_kernel(const float* __restrict__ scores, const int32_t* __res
 
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
+#if defined(__HIPCC__)
+#include "qsa_topk_bucket.cuh"
+#endif
 template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
+#if defined(__HIPCC__)
+    if (ONLY_FAILED && (steps[(size_t) blockIdx.x * kStepCount + kStepWidth] == 0 ||
+                        ids[(size_t) blockIdx.x * cap] >= 0)) return;
+#else
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
+#endif
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
@@ -4247,6 +4256,29 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 7168);
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
+    static const bool bucket = [] {
+        const char* e = std::getenv("STRATA_HIP_TOPK_BUCKET");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (bucket && !old && counted && reach >= 12000 && reach <= 65536 && nq >= 64 && s.idx_block == R &&
+        cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        static strata::core::PerDeviceFlag<> measured;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && measured.get(dev, [](int id) {
+                cudaDeviceProp p{};
+                return cudaGetDeviceProperties(&p, id) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
+            })) {
+            const auto cs = static_cast<cudaStream_t>(stream);
+            bucket_topk<256, 2048><<<(unsigned) nq, 256, 0, cs>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, cs>>>(scores, steps, max_blocks, cap, ids);
+            const auto status = cudaGetLastError();
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "qsa_block_topk (bucket): %s\n", cudaGetErrorString(status));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     if (old || too_small) {
 #else
     constexpr int64_t kWideMinBlocks = 4608;   // RTX 3060: a prompt batch below ~18K cells is faster on the ref
