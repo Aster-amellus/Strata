@@ -7408,7 +7408,7 @@ int i8_wmma12_mode(const NativeExpertLayout& L) {
 template<int T, bool GU, int TM, int Capacity>
 void i8_launch_inline(const I8InlineTiles<Capacity>& group, const NativeExpertLayout& L, const int32_t* indices,
                       const block_q8_1* x, block_q8_1* hq, float* out, cudaStream_t stream) {
-    constexpr size_t smem = I8Smem<T, TM, false>::bytes;
+    constexpr size_t smem = I8Smem<T, TM, false, 1>::bytes;
     const dim3 grid(group.tiles[group.n] << group.feature_shift,
                     (GU ? L.n_ff / 32 : L.n_embd / 64) >> group.feature_shift);
     i8_kernel<T, GU, TM, false, false, true, I8InlineTiles<Capacity>><<<grid, I8_NT, smem, stream>>>(
@@ -7463,7 +7463,12 @@ bool native_expert_i8_inline(const NativeExpertLayout& L, const void* blobs, con
     const int tile = i8_env_int("STRATA_I8_TM", 0);
     if (tile != 0 && tile != 2) return false;
     // Two token panels reuse the same staged weights when the experts have many rows.
-    if (i8_env_int("STRATA_I8_WMMA_ROWS", 32) == 64) {
+    const int requested=i8_env_int("STRATA_I8_WMMA_ROWS",32);
+    if(requested==128 && !iq3_pair(L) && (static_cast<const int32_t*>(starts)[groups]-static_cast<const int32_t*>(starts)[0])/groups >= 96) {
+        if(groups<=16)return i8_run_inline<16,8>(L,blobs,starts,groups,dst,tok,x,scratch,out,stream);
+        return i8_run_inline<kI8InlineMaxExperts,8>(L,blobs,starts,groups,dst,tok,x,scratch,out,stream);
+    }
+    if (requested>=64) {
         if (groups <= 16) return i8_run_inline<16, 4>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
         return i8_run_inline<kI8InlineMaxExperts, 4>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
     }
