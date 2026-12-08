@@ -18555,6 +18555,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_MOE_ROUTE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 427,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Choose the local grouped prefill kernel by gate/up format on gfx1201 (q4k, q5k, iq4xs, all); unset keeps upstream preference.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_PLAN_PUBLISH",
    "backends": [
     "hip"
