@@ -2093,6 +2093,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// A single-sequence verification graph knows its width when captured. Do not
+// load per-slot pointers or loop over a runtime number of query heads per CTA.
+template<int NQ>
+__global__ void __launch_bounds__(SCORE_WARPS*32)
+block_scores_fixed_window(const float* __restrict__ pooled,const float* __restrict__ dead,const float* __restrict__ q,
+                          const int32_t* __restrict__ steps,int64_t stride,float* __restrict__ scores,bool early) {
+    block_scores_multi_body(pooled,dead,q,steps,NQ,stride,scores,early,{});
+}
+#endif
+
 // Wide decode windows (nq = 9..64, no active_blocks): tile block_scores_multi_body across blockIdx.y in groups of MQ.
 // Preserves the exact 0-ULP per-(block, query) arithmetic and early_exit of block_scores_multi_kernel while avoiding
 // launching up to (max_blocks / SCORE_WARPS) * nq empty CTAs in block_scores_kernel on large --max-context reservations.
@@ -3306,6 +3317,18 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        static const bool fixed=[] {const char* e=std::getenv("STRATA_HIP_SCORE_FIXED_WINDOW");return e && !std::strcmp(e,"1");}();
+        static strata::core::PerDeviceFlag<> gfx;
+        int dev=0;
+        if(fixed && nq>=1 && nq<=6 && hipGetDevice(&dev)==hipSuccess && gfx.get(dev,[](int id){
+            hipDeviceProp_t p{};return hipGetDeviceProperties(&p,id)==hipSuccess && !std::strncmp(p.gcnArchName,"gfx1201",7);
+        })) {
+#define QSA_FIXED_CASE(N) case N: block_scores_fixed_window<N><<<256, SCORE_WARPS*32,0,(cudaStream_t)stream>>>(pooled,dead,q_idx,steps,max_blocks,scores,scores_early_exit()); break
+            switch(nq) { QSA_FIXED_CASE(1); QSA_FIXED_CASE(2); QSA_FIXED_CASE(3); QSA_FIXED_CASE(4); QSA_FIXED_CASE(5); QSA_FIXED_CASE(6); }
+#undef QSA_FIXED_CASE
+        } else
+#endif
         block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
                                                                                      max_blocks, scores, scores_early_exit());
         const cudaError_t e = cudaGetLastError();

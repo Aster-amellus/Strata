@@ -1,5 +1,5 @@
 foreach(mode IN ITEMS 0 1)
-  execute_process(COMMAND "${CMAKE_COMMAND}" -E env STRATA_ATTN_LANECELL=1 STRATA_HIP_INT8_ATTN_SPECIALIZE=${mode} "${EXE}" "${CMAKE_CURRENT_BINARY_DIR}/int8-kv-output-${mode}.bin" RESULT_VARIABLE rc)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E env STRATA_ATTN_LANECELL=1 STRATA_HIP_SCORE_FIXED_WINDOW=${mode} STRATA_HIP_INT8_ATTN_SPECIALIZE=${mode} "${EXE}" "${CMAKE_CURRENT_BINARY_DIR}/int8-kv-output-${mode}.bin" RESULT_VARIABLE rc)
   if(rc EQUAL 77)
     message("SKIP: requires gfx1201 and q4_lite")
     return()
