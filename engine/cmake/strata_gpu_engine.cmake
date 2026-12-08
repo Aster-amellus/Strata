@@ -1058,6 +1058,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
 
+  if(STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(hip_int8_kv_decode_parity tests/hip/int8_kv_decode_parity.cpp)
+    target_link_libraries(hip_int8_kv_decode_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME hip_int8_kv_decode_parity COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:hip_int8_kv_decode_parity>
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/compare_int8_attn.cmake)
+    set_tests_properties(hip_int8_kv_decode_parity PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP: requires gfx1201")
+  endif()
+
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

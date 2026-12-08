@@ -5,6 +5,9 @@ people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyo
 The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are
 covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
 
+On gfx1201, Qwen4 GGUF builds can opt into a specialized batched INT8 decode kernel with
+`STRATA_HIP_INT8_ATTN_SPECIALIZE=1` when lane-cell attention is active. FP8 pools keep the existing kernel.
+
 ## Quick start
 
 Use the matching [desktop app or Terminal](INSTALL.md). The engine package carries the HIP runtime, so only the AMD

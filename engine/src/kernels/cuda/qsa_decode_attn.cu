@@ -1,6 +1,9 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#if defined(__HIPCC__) && defined(STRATA_KV_FP8) && !defined(STRATA_HIP_GFX906)
+#include "strata/core/per_device_flag.hpp"
+#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -352,13 +355,18 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool PureInt8 = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, QsaAttnPools p,
                                                              const int32_t* ids,
                                                              const int32_t* step, int n_kv_heads,
                                                              int page_size, float scale, float* part_acc,
                                                              float* part_m, float* part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
+#if defined(STRATA_KV_FP8)
+    // PERF: on gfx1201 an in-kernel FP8 choice in the INT8 lane-cell specialization
+    // cost 2044 scratch bytes/work-item in a 200k trace. The host has checked the pool.
+    if constexpr (PureInt8) p.fp8 = false;
+#endif
     attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                                  part_acc, part_m, part_l, n_chunks, cap,
                                                                  scratch_stride);
@@ -1155,7 +1163,27 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (lane_cell) {
         if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
-        else if (kv_mode == 1) STRATA_ATTN_LC(1);
+        else if (kv_mode == 1) {
+#if defined(__HIPCC__) && defined(STRATA_KV_FP8) && !defined(STRATA_HIP_GFX906)
+            static const bool enabled = [] {
+                const char* value = std::getenv("STRATA_HIP_INT8_ATTN_SPECIALIZE");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            static strata::core::PerDeviceFlag<> gfx1201;
+            int dev;
+            if (enabled && G == 8 && !qsa_pools_fp8(pools) && hipGetDevice(&dev) == hipSuccess &&
+                gfx1201.get(dev, [](int id) {
+                    hipDeviceProp_t prop{};
+                    return hipGetDeviceProperties(&prop, id) == hipSuccess &&
+                           std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
+                })) {
+                launch_pdl(attn_chunk_kernel<1, true, false, false, true>, grid, dim3(THREADS), 0, st,
+                           q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale,
+                           part_acc, part_m, part_l, n_chunks, (int)cap, stride);
+            } else
+#endif
+                STRATA_ATTN_LC(1);
+        }
         else STRATA_ATTN_LC(0);
     } else
 #undef STRATA_ATTN_LC
