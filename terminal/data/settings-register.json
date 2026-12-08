@@ -18170,6 +18170,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_DF2_SPLIT_GQA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2105,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Opt-in split-key FP32 ring path for the Qwen4 causal 16:2 DFlash2 shape on gfx1201.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_DSPARK_PROF",
    "backends": [
     "hip"
