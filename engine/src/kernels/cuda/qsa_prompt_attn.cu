@@ -2484,7 +2484,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                                                                    uint16_t* __restrict__ o16, int64_t ld16) {
 #if STRATA_PA_WMMA
     using Value = std::conditional_t<FP16_KV, _Float16, uint8_t>;
-    __shared__ SmemWT<TR ? G : 16, TR >= 2 ? 72 : WVS, Value> S;
+    __shared__ SmemWT<TR ? G : 16, FP16_KV ? 24 : (TR >= 2 ? 72 : WVS), Value> S;
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
@@ -2543,6 +2543,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         long long r = -1;
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
+            // The resident and streamed tables both map four cells per page in this geometry.
+            if constexpr (FP16_KV) {
+                if (page_size == 4 && n_kv_heads == 2) {
+                    const int pg=__ldg(p.page_table+(cell>>2));
+                    return pg<0 ? -1LL : (8LL*pg + kvh*4 + (cell&3));
+                }
+            }
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
@@ -2609,8 +2616,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         // stage this wave's V slice and scale
         {
             if constexpr (FP16_KV) {
-                auto* dst = reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
-                for (int j = 0; j < 8; ++j) dst[j] = cd.v[j];
+                // FP16: V is staged one 16-dimension fragment at a time just before its PV product.
             } else if constexpr (TR >= 2) {   // 72-byte rows (8-byte aligned): 1,024 bytes less LDS a block
                 uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][lane][0]);
                 dst[0] = make_uint2(cd.v[0].x, cd.v[0].y); dst[1] = make_uint2(cd.v[0].z, cd.v[0].w);
@@ -2678,7 +2684,40 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         }
         __syncthreads();
         // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells
-        {
+        if constexpr (FP16_KV) {
+            // PERF: four tiles consumed serially by one wave need only one tile of LDS.
+            // Keep P's two fragments in registers while staging each V tile (32 rows x 16 dims).
+            wh8 ah[2],al[2];
+#pragma unroll
+            for (int ks=0;ks<2;++ks) {
+                const int cb=ks*16+PA_KOFF(half);
+#pragma unroll
+                for (int i=0;i<PA_KL;++i) {
+                    const float pv=(col<G ? S.p[col][cb+i] : 0.f)*16384.f;
+                    ah[ks][i]=(_Float16)pv;
+                    al[ks][i]=(_Float16)(pv-(float)ah[ks][i]);
+                }
+            }
+#pragma unroll
+            for (int j=0;j<4;++j) {
+                uint4* dst=reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
+                dst[0]=cd.v[j*2]; dst[1]=cd.v[j*2+1];
+                __syncwarp();
+                wf8 v={};
+#pragma unroll
+                for (int ks=0;ks<2;++ks) {
+                    wh8 b;
+#pragma unroll
+                    for(int i=0;i<PA_KL;++i)b[i]=S.v[warp][ks*16+PA_KOFF(half)+i][col];
+                    v=wmma_f16(ah[ks],b,v);
+                    if constexpr(SPLIT)v=wmma_f16(al[ks],b,v);
+                }
+                __syncwarp();
+#pragma unroll
+                for (int i=0;i<8;++i)
+                    acc[j][i]=fmaf(acc[j][i],S.alpha[PA_ROW(i,half)],v[i]*(1.f/16384.f));
+            }
+        } else         {
             float vmax = FP16_KV ? 1.0f : S.vs[warp][lane];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
