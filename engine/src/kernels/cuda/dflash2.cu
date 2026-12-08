@@ -2066,6 +2066,18 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "q4_draft_split_attention.cuh"
+void df2_qwen4_attention(const float* q,const float* k,const float* v,const float* kb,const float* vb,const int32_t* pos,
+                         int ring,int win,float* part,void* xq,float* xd,void* stream,const int64_t* tags,const int32_t* epoch) {
+    static_assert(kDf2MaxChunks*4*32*130 >= 8*2048+16*8*16*130, "partial scratch must contain the f32 output and 16 splits");
+    auto st=static_cast<cudaStream_t>(stream);
+    auto* partial=part+8*2048;
+    qwen4_gqa_parts<16><<<dim3(4,8,16),128,0,st>>>(q,k,v,kb,vb,pos,ring,win,tags,epoch,partial);
+    qwen4_gqa_merge<16><<<dim3(16,8),128,0,st>>>(partial,part,static_cast<int8_t*>(xq),xd);
+    check("Qwen4 split attention");
+}
+#endif
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
     df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
@@ -2090,6 +2102,15 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     const dim3 grid(groups, kDf2MaxChunks);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIP_PLATFORM_AMD__)
+    static const bool split=[] {const char* e=std::getenv("STRATA_HIP_DF2_SPLIT_GQA");return e && !std::strcmp(e,"1");}();
+    if (split && causal && q_heads==16 && kv_heads==2 && window>0 && window<=2048 && g_attn_variant==0) {
+        static strata::core::PerDeviceFlag<> tested;
+        int dev=0;
+        if (hipGetDevice(&dev)==hipSuccess && tested.get(dev,[](int id){hipDeviceProp_t p{};return hipGetDeviceProperties(&p,id)==hipSuccess && !std::strncmp(p.gcnArchName,"gfx1201",7);})) {
+            df2_qwen4_attention(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch);
+            return;
+        }
+    }
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
         attn_part_wmma_gfx11_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
