@@ -157,6 +157,19 @@ source-checkout option for developers, not a way to start the released app.
   that range and the ones after it stay unpinned and the log says so (`strata pin: ... (#3431)`); that start reads prompts more
   slowly but correctly. `STRATA_STACK_ISOLATE=0` runs the engine as before, without the reservation below 1 TiB.
 - **WMMA prompt attention** is opt-in on Windows (`STRATA_HIP_WMMA=1`); it is the default on gfx12 on Linux.
+  On gfx1201, set `STRATA_HIP_WMMA_FP16_KV=1` to try matrix-core prompt attention with FP16 KV in the Qwen4 GGUF engine (eight query heads per KV head). It also requires WMMA prompt attention to be enabled. The FP16 pool is unchanged, but the matrix products accumulate in a different order. Leave the switch unset to keep the existing path.
+
+For the single-card Qwen4 GGUF integration build, the following opt-ins can be measured independently. They do not select a model or change KV precision.
+
+| Setting | Path on gfx1201 |
+|---|---|
+| `STRATA_HIP_SEL_WAVEPACK=1`, `STRATA_HIP_TOPK_BUCKET=1` | Pack QSA prompt operands in the existing attention scratch, then run counted exact top-k with a per-row fallback. The scorer also requires `STRATA_SELECT_WMMA=1`. |
+| `STRATA_HIP_COMBINE_NORM=4` | Combine expert rows with the residual update and next normalization only when the live input/output buffers are disjoint. |
+| `STRATA_HIP_INT8_ATTN_SPECIALIZE=1` | Use a dedicated INT8 decode-attention launch when lane-cell attention is active. FP8 pools keep the previous implementation. |
+| `STRATA_HIP_SCORE_FIXED_WINDOW=1` | Specialize the existing single-sequence index scorer for verification windows of one through six rows. |
+| `STRATA_HIP_MOE_ROUTE=q4k`, `q5k`, `iq4xs` or `all` | Allow selected expert formats to enter the downstream grouped path when `STRATA_I8_WMMA12=2` and grouped dispatch are enabled. With no override the upstream fused-expert preference is retained. |
+| `STRATA_HIP_DF2_SPLIT_GQA=1` | Try the split attention implementation for the explicit Qwen4 DFlash2 pack's causal 16-query-head/two-KV-head FP32 ring, up to 2,048 cells. Other geometries, noncausal attention and BF16 rings keep their original path. |
+
 
 **Memory the system keeps (Qwen4-35B-A3B UD builds, #8413).** On a Windows PC with a discrete card the Control raises setup's
 `--vram-reserve-mib 512` to the engine's own Windows floor for the card (1280 MiB on a 16 GB card, 960 on 10 to 12 GB, 640 on 6 to 8 GB):

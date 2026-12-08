@@ -7347,6 +7347,11 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+static bool iq3_pair(const NativeExpertLayout& L) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HIP_IQ3_TEST"); return v && v[0] == '1'; }();
+    return on && L.n_embd == 2048 && L.n_ff == 512 && std::strncmp(i8_device_gcn(), "gfx1201", 7) == 0 &&
+        ((L.gu_type == 18 && L.d_type == 21) || (L.gu_type == 21 && L.d_type == 23) || (L.gu_type == 23 && L.d_type == 12));
+}
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
@@ -7356,10 +7361,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && (i8_d_type(L.d_type) || iq3_pair(L)) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #else
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && (i8_d_type(L.d_type) || iq3_pair(L)) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #endif
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -7390,6 +7395,87 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     i8_put_record_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(a, (uint32_t*) dst, (int) (bytes / 4));
     return cudaGetLastError() == cudaSuccess;
 }
+
+#if defined(__HIPCC__)
+namespace {
+int i8_wmma12_mode(const NativeExpertLayout& L) {
+    const int mode = i8_env_int("STRATA_I8_WMMA12", 0);
+    if ((mode != 1 && mode != 2) || L.n_embd != 2048 || L.n_ff != 512 ||
+        (!iq3_pair(L) && ((L.gu_type != 12 && L.gu_type != 13 && L.gu_type != 23) || (L.d_type != 13 && L.d_type != 14)))) return 0;
+    return std::strncmp(i8_device_gcn(), "gfx1201", 7) == 0 ? mode : 0;
+}
+
+template<int T, bool GU, int TM, int Capacity>
+void i8_launch_inline(const I8InlineTiles<Capacity>& group, const NativeExpertLayout& L, const int32_t* indices,
+                      const block_q8_1* x, block_q8_1* hq, float* out, cudaStream_t stream) {
+    constexpr size_t smem = I8Smem<T, TM, false, 1>::bytes;
+    const dim3 grid(group.tiles[group.n] << group.feature_shift,
+                    (GU ? L.n_ff / 32 : L.n_embd / 64) >> group.feature_shift);
+    i8_kernel<T, GU, TM, false, false, true, I8InlineTiles<Capacity>><<<grid, I8_NT, smem, stream>>>(
+        group, nullptr, nullptr, nullptr, indices, x, hq, out, L, 0);
+    i8_note_launch(GU, TM, smem);
+    check(GU ? "native_expert_i8_inline/gu" : "native_expert_i8_inline/down");
+}
+template<int Capacity, int TM>
+bool i8_run_inline(const NativeExpertLayout& L, const void* blobs, const void* starts, int groups,
+                   const int32_t* dst, const int32_t* tok, const void* x, void* scratch, float* out, void* stream) {
+    I8InlineTiles<Capacity> group{};
+    group.n = groups;
+    const int features = i8_env_int("STRATA_I8_FEATURE_TILES", 1);
+    group.feature_shift = features >= 16 ? 4 : features >= 8 ? 3 : features >= 4 ? 2 : features >= 2 ? 1 : 0;
+    std::memcpy(group.blobs, blobs, groups * sizeof(group.blobs[0]));
+    std::memcpy(group.starts, starts, (groups + 1) * sizeof(group.starts[0]));
+    // PERF: the staged walk already has the final row counts. Passing this plan to both
+    // products avoids the record upload kernel, the tile-prefix kernel and their empty blocks.
+    for (int i = 0; i < groups; ++i)
+        group.tiles[i + 1] = group.tiles[i] + (group.starts[i + 1] - group.starts[i] + 16 * TM - 1) / (16 * TM);
+    if (group.tiles[groups] == 0) return false;
+    auto* hq = static_cast<block_q8_1*>(scratch);
+    auto* xq = static_cast<const block_q8_1*>(x);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (L.gu_type) {
+        case 18: i8_launch_inline<18, true, TM>(group, L, tok, xq, hq, out, s); break;
+        case 21: i8_launch_inline<21, true, TM>(group, L, tok, xq, hq, out, s); break;
+        case 12: i8_launch_inline<12, true, TM>(group, L, tok, xq, hq, out, s); break;
+        case 13: i8_launch_inline<13, true, TM>(group, L, tok, xq, hq, out, s); break;
+        case 23: i8_launch_inline<23, true, TM>(group, L, tok, xq, hq, out, s); break;
+    }
+    if (L.d_type == 21) i8_launch_inline<21, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 23) i8_launch_inline<23, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 12) i8_launch_inline<12, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else if (L.d_type == 13) i8_launch_inline<13, false, TM>(group, L, dst, hq, nullptr, out, s);
+    else i8_launch_inline<14, false, TM>(group, L, dst, hq, nullptr, out, s);
+    return true;
+}
+}  // namespace
+
+int native_expert_i8_inline_batch(const NativeExpertLayout& L) {
+    const int requested = i8_env_int("STRATA_I8_GROUP", 16);
+    if (requested <= 16 || i8_wmma12_mode(L) != 2 || i8_env_int("STRATA_I8_BISECT", 0)) return 16;
+    const int tile = i8_env_int("STRATA_I8_TM", 0);
+    if (tile != 0 && tile != 2) return 16;
+    return requested >= kI8InlineMaxExperts ? kI8InlineMaxExperts : 32;
+}
+
+bool native_expert_i8_inline(const NativeExpertLayout& L, const void* blobs, const void* starts, int groups,
+                             const int32_t* dst, const int32_t* tok, const void* x, void* scratch, float* out, void* stream) {
+    if (i8_wmma12_mode(L) != 2 || groups < 1 || groups > kI8InlineMaxExperts || i8_env_int("STRATA_I8_BISECT", 0)) return false;
+    const int tile = i8_env_int("STRATA_I8_TM", 0);
+    if (tile != 0 && tile != 2) return false;
+    // Two token panels reuse the same staged weights when the experts have many rows.
+    const int requested=i8_env_int("STRATA_I8_WMMA_ROWS",32);
+    if(requested==128 && !iq3_pair(L) && (static_cast<const int32_t*>(starts)[groups]-static_cast<const int32_t*>(starts)[0])/groups >= 96) {
+        if(groups<=16)return i8_run_inline<16,8>(L,blobs,starts,groups,dst,tok,x,scratch,out,stream);
+        return i8_run_inline<kI8InlineMaxExperts,8>(L,blobs,starts,groups,dst,tok,x,scratch,out,stream);
+    }
+    if (requested>=64) {
+        if (groups <= 16) return i8_run_inline<16, 4>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
+        return i8_run_inline<kI8InlineMaxExperts, 4>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
+    }
+    if (groups <= 16) return i8_run_inline<16, 2>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
+    return i8_run_inline<kI8InlineMaxExperts, 2>(L, blobs, starts, groups, dst, tok, x, scratch, out, stream);
+}
+#endif
 
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
@@ -7456,6 +7542,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+#if defined(__HIPCC__)
+    a.wmma12 = i8_wmma12_mode(L) != 0;
+#endif
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
@@ -7472,7 +7561,10 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
-    if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
+    if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
+    else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);
+    else if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);

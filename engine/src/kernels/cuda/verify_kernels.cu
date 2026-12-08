@@ -2952,12 +2952,15 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 #endif
 #endif   // STRATA_Q4_OPT && !__HIPCC__
 
-template <int NT>
+template <int NT, bool Publish = false>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+                                                                int32_t* __restrict__ pl, long long capx,
+                                                                const float4* x = nullptr, float4* host_x = nullptr,
+                                                                int n4 = 0, int32_t* host_ids = nullptr,
+                                                                uint32_t* ticket = nullptr, uint32_t step = 0) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -2973,7 +2976,22 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     } else {
         s_ids[tid] = -1;
     }
-    __syncthreads();
+    if constexpr (Publish) {
+        if (tid < n) host_ids[tid] = eid;
+        const bool miss = __syncthreads_or(tid < n && slot < 0);
+        if (miss) {
+            for (int i = tid; i < n4; i += NT) host_x[i] = x[i];
+        }
+        if (miss || tid < n) __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            // The CPU may start its cold experts while this CTA groups the resident ones.
+            *reinterpret_cast<volatile uint32_t*>(ticket) = step;
+            __threadfence_system();
+        }
+    } else {
+        __syncthreads();
+    }
 
     int first_j = tid;
     int rank_in_group = 0;
@@ -3585,6 +3603,22 @@ void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int
 bool route_and_plan_256x8_supported() { return false; }
 void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
                           int32_t*, long long, void*, uint32_t*) {}
+#endif
+#if defined(STRATA_USE_HIP)
+void resident_hits_plan_publish(const int32_t* ids, int n, int k, const int32_t* res, int experts,
+                                const uint8_t* cache, const unsigned long long* offsets, long long blob,
+                                int32_t* plan, long long capacity, const float* x, float* host_x, int floats,
+                                int32_t* host_ids, uint32_t* ticket, uint32_t step, void* stream) {
+    if (n < 1 || n > 256 || k < 1 || n % k || capacity < n || floats < 1 || floats % 4) {
+        std::fprintf(stderr, "resident_hits_plan_publish: invalid plan or activation dimensions (%d entries, %d floats)\n", n, floats);
+        std::exit(1);
+    }
+    // PERF: one CTA reads each residency entry once for both the host and device paths.
+    resident_hits_plan_kernel<256, true><<<1, 256, 0, (cudaStream_t)stream>>>(
+            ids, n, k, res, experts, cache, offsets, blob, plan, capacity, (const float4*)x,
+            (float4*)host_x, floats / 4, host_ids, ticket, step);
+    check("resident_hits_plan_publish");
+}
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

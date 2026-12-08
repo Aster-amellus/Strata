@@ -100,5 +100,23 @@ class Main(unittest.TestCase):
             self.assertEqual(MP.read_profile(str(out), NE), full_base())
 
 
+    def test_rank_by_chunks_instead_of_tokens(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "counts.bin"
+            record = struct.Struct("<6i")
+            path.write_bytes(record.pack(0, 4, 128, 1, 0, 0) + record.pack(0, 4, 0, 1, 0, 0))
+            counts = MP.read_prefill_counts(path, 4, 2)
+            self.assertEqual(counts, {(0, 0): 1, (0, 1): 2})
+            ranked, _ = MP.rank_profile([], counts, 4, no_base=True, n_layer=2)
+            self.assertEqual(ranked[:2], [(0, 1), (0, 0)])
+            profile = Path(d) / "profile.bin"
+            MP.write_profile(profile, ranked, 4, 2)
+            self.assertEqual(MP.read_profile(profile, 4, 2), ranked)
+            self.assertEqual(len(ranked), 8)
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                MP.read_prefill_counts(path, 4, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

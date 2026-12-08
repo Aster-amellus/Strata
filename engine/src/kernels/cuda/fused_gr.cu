@@ -25,6 +25,7 @@
 #include <cuda_bf16.h>
 #endif
 #include <cuda_runtime.h>
+#include "strata/kernels/dequant_bf16.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -256,6 +257,40 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
         a.mixed[d0 + t] = s / (float) HC;
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+// PERF: For a pending residual write, eight columns per workgroup give the RX 9070
+// four times as many workgroups as gr_up_kernel. Each lane loads eight BF16 weights
+// per stream and reuses its low-rank activation registers across all four streams.
+__global__ void __launch_bounds__(THREADS) gr_up_wave256_kernel(FusedGrArgs a) {
+    __shared__ float contributions[HC][WARPS];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int first_col = blockIdx.x * WARPS;
+    const int col = first_col + wave;
+    const float4 lo0 = reinterpret_cast<const float4*>(a.lo)[2 * lane];
+    const float4 lo1 = reinterpret_cast<const float4*>(a.lo)[2 * lane + 1];
+#pragma unroll
+    for (int stream = 0; stream < HC; ++stream) {
+        const int row = stream * N + col;
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(a.w_up + size_t(row) * 256) + lane);
+        const float gate = warp_sum(dot8u(unpack8(w), lo0, lo1));
+        if (lane == 0) {
+            const float r = fmaf(a.bo_prev[col], 2.0f * sigmoidf_(a.inj_prev[stream] / (float) HC), a.R[row]);
+            a.R_out[row] = r;
+            const float x = r * a.w_norm[row] * a.rs[stream];
+            contributions[stream][wave] = x * sigmoidf_(gate);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < WARPS) {
+        float mixed = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) mixed += contributions[c][threadIdx.x];
+        a.mixed[first_col + threadIdx.x] = mixed / (float) HC;
+    }
+}
+#endif
 
 // ================================ plan v0.3 P6: T tokens, one weight read ================================
 struct GrMulti {
@@ -6685,6 +6720,9 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 }
 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+#if defined(STRATA_USE_HIP)
+    if (try_q8_0_bf16_flat(q8, n_blocks, bf16, stream)) return;
+#endif
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
 }
 
@@ -6717,6 +6755,15 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         gr_up_kernel<true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     } else {
         gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+        static const bool use_wave = [] {
+            if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+            const char* flag = std::getenv("STRATA_GR_UP_WAVE");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (use_wave && a.apply) gr_up_wave256_kernel<<<N / WARPS, THREADS, 0, st>>>(a);
+        else
+#endif
         gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
     }
     const cudaError_t e = cudaGetLastError();

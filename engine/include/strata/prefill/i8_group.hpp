@@ -35,22 +35,27 @@ static_assert(kRecBytes <= strata::kernels::kI8PutRecordMax && kRecBytes % 4 == 
 /// expert (expert i of the group is order[j0 + i]).  A launch in the middle of a group (the walk skipped a ring entry) runs [first, n) as a group of its
 /// own and moves `first` up; the group is `reset` when its last expert has gone.
 struct Group {
-    const uint8_t* blob[kGroupMax] = {};
+#if defined(STRATA_USE_HIP)
+    static constexpr int capacity = strata::kernels::kI8InlineMaxExperts;
+#else
+    static constexpr int capacity = kGroupMax;
+#endif
+    const uint8_t* blob[capacity] = {};
     int first = 0, n = 0;
     size_t j0 = 0;
 
     bool open() const { return n > first; }
     /// expert `j` of the layer's order takes position q = j % kGroupMax of the group.
-    void add(size_t j, const uint8_t* b) {
-        const size_t q = j % (size_t) kGroupMax;
+    void add(size_t j, const uint8_t* b, int limit = kGroupMax) {
+        const size_t q = j & (size_t) (limit - 1);
         blob[q] = b;
         n = (int) q + 1;
         j0 = j - q;
     }
     /// the group has its last expert: a full group, or the layer's last expert.
-    static bool last(size_t j, size_t n_order) { return j % (size_t) kGroupMax + 1 == (size_t) kGroupMax || j + 1 == n_order; }
+    static bool last(size_t j, size_t n_order, int limit = kGroupMax) { return ((j + 1) & (size_t) (limit - 1)) == 0 || j + 1 == n_order; }
     void launched() { first = n; }
-    void reset() { *this = Group{}; }
+    void reset() { first = n = 0; }
 };
 
 /// Launches the open group's experts [first, n) of one layer: one record (blob pointers, bounds relative to the first row, count) goes up through
@@ -68,6 +73,17 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
     const int64_t nr = (int64_t) off[(size_t) order[b - 1]] + cnt[(size_t) order[b - 1]] - r0;
     if (rows) *rows = nr;
     if (experts) *experts = ne;
+#if defined(STRATA_USE_HIP)
+    if (ne > kGroupMax) {
+        if (few || ne > Group::capacity || nr <= 0 ||
+            strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * gu_row_floats * sizeof(float)) return false;
+        int32_t starts[Group::capacity + 1];
+        for (int i = 0; i < ne; ++i) starts[i] = (int32_t) (off[(size_t) order[a+i]] - r0);
+        starts[ne] = (int32_t) nr;
+        return strata::kernels::native_expert_i8_inline(L, g.blob + g.first, starts, ne, ids_identity, src_dev + r0, x_q8_1,
+                                                        gu_scratch + r0 * gu_row_floats, dm + r0 * dm_row_floats, stream);
+    }
+#endif
     uint8_t rec_h[kRecBytes] = {};
     for (int i = 0; i < ne; ++i) {
         const unsigned long long p = (unsigned long long) (uintptr_t) g.blob[g.first + i];
@@ -87,9 +103,15 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
                                                ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) gu_scratch, dm + r0 * dm_row_floats, stream);
         return true;
     }
-    if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float) ||
-        !upload((const void*) rec_h, kRecBytes))
+    if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float))
         return false;
+#if defined(STRATA_USE_HIP)
+    if (strata::kernels::native_expert_i8_inline(L, rec_h, rec_h + kRecStart, ne, ids_identity, src_dev + r0, x_q8_1,
+                                                gu_scratch + r0 * gu_row_floats, dm + r0 * dm_row_floats, stream)) {
+        return true;
+    }
+#endif
+    if (!upload(rec_h, kRecBytes)) return false;
     strata::kernels::native_expert_i8(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                       ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream);
     return true;

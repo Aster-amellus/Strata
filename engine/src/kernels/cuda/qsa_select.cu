@@ -1,5 +1,7 @@
+#include <stdexcept>
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
@@ -912,6 +914,9 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
         }
     }
 }
+
+
+#include "qsa_wavepacked.cuh"
 
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
@@ -1895,11 +1900,19 @@ block_topk_wide_v2_kernel(const float* __restrict__ scores, const int32_t* __res
 
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
+#if defined(__HIPCC__)
+#include "qsa_topk_bucket.cuh"
+#endif
 template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
+#if defined(__HIPCC__)
+    if (ONLY_FAILED && (steps[(size_t) blockIdx.x * kStepCount + kStepWidth] == 0 ||
+                        ids[(size_t) blockIdx.x * cap] >= 0)) return;
+#else
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
+#endif
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
@@ -2079,6 +2092,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
                                                                               bool early_exit, QsaScoreRows srow = {}) {
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// A single-sequence verification graph knows its width when captured. Do not
+// load per-slot pointers or loop over a runtime number of query heads per CTA.
+template<int NQ>
+__global__ void __launch_bounds__(SCORE_WARPS*32)
+block_scores_fixed_window(const float* __restrict__ pooled,const float* __restrict__ dead,const float* __restrict__ q,
+                          const int32_t* __restrict__ steps,int64_t stride,float* __restrict__ scores,bool early) {
+    block_scores_multi_body(pooled,dead,q,steps,NQ,stride,scores,early,{});
+}
+#endif
 
 // Wide decode windows (nq = 9..64, no active_blocks): tile block_scores_multi_body across blockIdx.y in groups of MQ.
 // Preserves the exact 0-ULP per-(block, query) arithmetic and early_exit of block_scores_multi_kernel while avoiding
@@ -3293,6 +3317,18 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        static const bool fixed=[] {const char* e=std::getenv("STRATA_HIP_SCORE_FIXED_WINDOW");return e && !std::strcmp(e,"1");}();
+        static strata::core::PerDeviceFlag<> gfx;
+        int dev=0;
+        if(fixed && nq>=1 && nq<=6 && hipGetDevice(&dev)==hipSuccess && gfx.get(dev,[](int id){
+            hipDeviceProp_t p{};return hipGetDeviceProperties(&p,id)==hipSuccess && !std::strncmp(p.gcnArchName,"gfx1201",7);
+        })) {
+#define QSA_FIXED_CASE(N) case N: block_scores_fixed_window<N><<<256, SCORE_WARPS*32,0,(cudaStream_t)stream>>>(pooled,dead,q_idx,steps,max_blocks,scores,scores_early_exit()); break
+            switch(nq) { QSA_FIXED_CASE(1); QSA_FIXED_CASE(2); QSA_FIXED_CASE(3); QSA_FIXED_CASE(4); QSA_FIXED_CASE(5); QSA_FIXED_CASE(6); }
+#undef QSA_FIXED_CASE
+        } else
+#endif
         block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
                                                                                      max_blocks, scores, scores_early_exit());
         const cudaError_t e = cudaGetLastError();
@@ -3388,6 +3424,45 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+#if defined(__HIPCC__)
+bool qsa_pack_score_fragments(const float *pooled, const float *q, int nq,
+                           int rows, float *buf, size_t bytes, void *stream) {
+  const int qt = (nq + 15) / 16, kt = (rows + 15) / 16;
+  if (rows <= 0 || (size_t)(qt * 4 + kt) * 8 * 32 * 48 > bytes)
+    return false;
+  static strata::core::PerDeviceFlag<> gfx;
+  int dev;
+  if (cudaGetDevice(&dev) != cudaSuccess || !gfx.get(dev, [](int id) {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, id) == cudaSuccess &&
+               !std::strncmp(p.gcnArchName, "gfx1201", 7);
+      }))
+    return false;
+  pack_selector_wave<<<qt * 4 + kt, 256, 0, (cudaStream_t)stream>>>(
+      q, pooled, nq, rows, qt, kt, reinterpret_cast<uint4 *>(buf));
+  if (auto e = cudaGetLastError(); e != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(e));
+  return true;
+}
+void qsa_score_packed_fragments(const float *buf, const float *dead, const float *q,
+                         const int32_t *steps, int nq, int all, int q0,
+                         int64_t stride, int64_t reach, float *scores,
+                         void *stream) {
+  const auto *p = reinterpret_cast<const uint4 *>(buf);
+  const float *keys = reinterpret_cast<const float *>(
+      p + ((size_t(all) + 15) / 16) * 8 * 4 * 3 * 32);
+  const float *queries =
+      reinterpret_cast<const float *>(p + ((size_t)q0 / 16) * 8 * 4 * 3 * 32);
+  const int step = 4 * WITER * 16;
+  block_scores_wavepacked<<<dim3((reach + step - 1) / step, (nq + 15) / 16),
+                            128, 0, (cudaStream_t)stream>>>(
+      keys, queries, steps, nq, stride, reach, scores);
+  block_scores_tail_kernel<<<nq, 32, 0, (cudaStream_t)stream>>>(dead, q, steps,
+                                                                stride, scores);
+  if (auto e = cudaGetLastError(); e != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(e));
+}
+#endif
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
@@ -4247,6 +4322,29 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 7168);
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
+    static const bool bucket = [] {
+        const char* e = std::getenv("STRATA_HIP_TOPK_BUCKET");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (bucket && !old && counted && reach >= 12000 && reach <= 65536 && nq >= 64 && s.idx_block == R &&
+        cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        static strata::core::PerDeviceFlag<> measured;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && measured.get(dev, [](int id) {
+                cudaDeviceProp p{};
+                return cudaGetDeviceProperties(&p, id) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
+            })) {
+            const auto cs = static_cast<cudaStream_t>(stream);
+            bucket_topk<256, 2048><<<(unsigned) nq, 256, 0, cs>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, cs>>>(scores, steps, max_blocks, cap, ids);
+            const auto status = cudaGetLastError();
+            if (status != cudaSuccess) {
+                std::fprintf(stderr, "qsa_block_topk (bucket): %s\n", cudaGetErrorString(status));
+                std::exit(1);
+            }
+            return;
+        }
+    }
     if (old || too_small) {
 #else
     constexpr int64_t kWideMinBlocks = 4608;   // RTX 3060: a prompt batch below ~18K cells is faster on the ref

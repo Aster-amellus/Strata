@@ -143,6 +143,13 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
 /// no host-to-device copy, so the write does not queue behind other copies in the copy engine (the prompt path's streamed experts).  False: too many bytes, or the launch failed.
 constexpr size_t kI8PutRecordMax = 512;
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
+#if defined(STRATA_USE_HIP)
+constexpr int kI8InlineMaxExperts = 64;
+int native_expert_i8_inline_batch(const NativeExpertLayout& L);
+// Launch a host-planned 32-entry gfx12 WMMA tile group directly; false selects the usual uploaded record.
+bool native_expert_i8_inline(const NativeExpertLayout& L, const void* blobs, const void* starts, int groups,
+                             const int32_t* dst, const int32_t* tok, const void* x, void* hq, float* out, void* stream);
+#endif
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);

@@ -17,6 +17,11 @@ bool dequant_bf16_supported(int ggml_type) noexcept;
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream);
 
+#if defined(STRATA_USE_HIP)
+/// Optional flat Q8_0 expansion for the HC scratch. Returns false when the ordinary kernel should run.
+bool try_q8_0_bf16_flat(const uint8_t* blocks, int64_t count, uint16_t* out, void* stream);
+#endif
+
 /// The same into FP16 bits (the prompt path's quantized-weight GEMMs: Q2_0 values are exact in FP16).
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream);

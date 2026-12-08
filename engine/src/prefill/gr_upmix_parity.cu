@@ -1,7 +1,7 @@
 #include "strata/core/emulate.hpp"
 // src/prefill/gr_upmix_parity.cu - the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX=1)
 // against the default pair (Gemm::bf16 - cuBLAS - writing `gated`, then gr_mix_r), on synthetic inputs of the model's
-// shapes (N = 2560, 4 streams, K = 320).  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
+// compiled shapes.  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
 // same bits (CUDA 13.3 on an RTX 5090 from 33 tokens - the prompt path's default there); elsewhere FP32 rounding: the
 // check bounds max |diff| / max |value| of `mixed`, counts the BF16 / FP16 images that differ, and measures both
 // against an FP64 reference on sampled tokens (the fused one must be as close to it as cuBLAS).
@@ -430,9 +430,9 @@ int main(int argc, char** argv) {
             return 77;
         }
 #if defined(__HIPCC__)
-        cudaDeviceProp prop;   // HIP: the gfx11 matrix-core kernel (gr_upmix refuses every other architecture)
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-            std::printf("gr_upmix_parity: not a gfx11 device, skipped\n");
+        cudaDeviceProp prop;   // HIP: the Wave32 matrix-core kernel
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || (!strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) && !strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName))) {
+            std::printf("gr_upmix_parity: not a gfx11 or gfx12 device, skipped\n");
             return 77;
         }
 #else

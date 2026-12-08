@@ -64,6 +64,10 @@ struct MkGdnArgs {
     int diag = 0;                    ///< bit 5 (32): skip phase 0 (STRATA_QFUSE); bit 8 (256): dynamic scheduler
 };
 
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+/// Qwen4-35B-A3B, one uncommitted row: all three projection matrices are native Q5_K.
+void q4_gdn_one(const MkGdnArgs& a, void* stream);
+#endif
 /// Allocate and zero the 16-uint device counter buffer for mk_gdn_dense.
 unsigned* mk_counters_alloc();
 /// Safe persistent grid size for `n_tok` on the current device (0 if unsupported).

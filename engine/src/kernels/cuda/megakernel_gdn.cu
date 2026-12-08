@@ -5,6 +5,7 @@
 // Ported from MIT Strata-rdna3 (nicejunjie/Strata-rdna3) with CU-count-safe persistent grid sizing (12..96 CUs)
 // and WDDM-safe 150 ms wall_clock64() spin guards (rdna3_wddm_guard.hpp).
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
@@ -12,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <stdexcept>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -269,17 +271,19 @@ struct StepShared {
     float wsum[S / 32];
 };
 
+template<int Threads = TH, bool LocalHead = false>
 __device__ __forceinline__ void step_body(StepShared& sh, int head, const float* __restrict__ state,
                                           const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
                                           const float* __restrict__ beta, const float* __restrict__ z,
                                           const float* __restrict__ gamma, float eps, float* __restrict__ y, int h_k, int h_v,
                                           int T, GdnQ81* __restrict__ xq, int tid) {
-    constexpr int RGT = TH / S, RPT = RG / RGT;
+    constexpr int RGT = Threads / S, RPT = RG / RGT;
     static_assert(RG % RGT == 0, "row groups must tile the block");
     const int col = tid % S;
     const int rg0 = tid / S;
-    const int qh = head % h_k;
-    const int qk = S * h_k;
+    const int qh = LocalHead ? 0 : head % h_k;
+    const int qk = LocalHead ? S : S * h_k;
+    const int v_offset = 2 * qk + (LocalHead ? 0 : head * S);
     const int value_dim = S * h_v;
     const int n = T;
     if (n > 0) {
@@ -316,7 +320,7 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
         }
         __syncthreads();
         const float kv_col = sh.red_kv[0][col] + sh.red_kv[1][col] + sh.red_kv[2][col] + sh.red_kv[3][col];
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        const float delta = (ht[v_offset + col] - g * kv_col) * beta[(size_t) t * h_v + head];
 #pragma unroll
         for (int j = 0; j < RPT; ++j) {
             const int rg = rg0 + j * RGT;
@@ -349,6 +353,47 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+
+// PERF: For one verified token each workgroup owns one value head's recurrence. Q/K heads
+// serve two value heads. Each block computes the shared Q/K inputs locally; only the
+// first owner writes them to the later commit graph's snapshot.
+__global__ void __launch_bounds__(S * RG) q4_gdn_head_kernel(MkGdnArgs a) {
+    constexpr int Threads = S * RG;
+    const int head = blockIdx.x;
+    __shared__ StepShared state_scratch;
+    __shared__ float local[3 * S], squares[2][S / 32];
+    const int tid = threadIdx.x, col = tid % S;
+    if (tid < 3 * S) {
+        const int component = tid / S;
+        const int c = component == 2 ? 2 * a.h_k * S + head * S + col
+                                     : component * a.h_k * S + (head % a.h_k) * S + col;
+        const float* hist = a.hist + c * 3;
+        const float* w = a.w_conv + c * 4;
+        const float sum = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + a.qkv[c] * w[3];
+        const float v = sum / (1.0f + __expf(-sum));
+        local[tid] = v;
+        if (component < 2) {
+            float sq = v * v;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if ((col & 31) == 0) squares[component][col / 32] = sq;
+        } else a.h[c] = v;
+    }
+    if (tid < 64) {
+        const int r = head + (tid / 32) * a.h_v;
+        ab_body<1>(r / 2, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a, a.gate, a.beta, a.n_embd, a.h_v, (r % 2) * 32 + tid % 32);
+    }
+    __syncthreads();
+    if (tid < 2 * S) {
+        const float* q = squares[tid / S];
+        const float v = local[tid] * rsqrtf((q[0] + q[1] + q[2] + q[3]) + a.eps);
+        local[tid] = v;
+        if (head < a.h_k) a.h[(tid / S) * a.h_k * S + head * S + col] = v;
+    }
+    __syncthreads();
+    step_body<Threads, true>(state_scratch, head, a.state, local, 3 * S, a.gate, a.beta,
+                             a.z, a.gamma, a.eps, a.y, a.h_k, a.h_v, 1, static_cast<GdnQ81*>(a.yq), tid);
+}
 
 __device__ __forceinline__ bool wave0() { return threadIdx.x < WARP; }
 __device__ __forceinline__ unsigned one0() { return threadIdx.x == 0 ? 1u : 0u; }
@@ -581,6 +626,17 @@ int mk_gdn_grid(int n_tok) {
     return 0;
 #endif
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+void q4_gdn_one(const MkGdnArgs& a, void* stream) {
+    if (!(a.diag & 32)) native_quantize_q8_1(a.x, a.xq, 2048, 1, stream);
+    native_q5_k_gdn_qkvz(a.w_qkv, a.w_z, a.xq, a.qkv, a.z, stream);
+    q4_gdn_head_kernel<<<a.h_v, S * RG, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    native_q5_k_mmvq(a.w_out, a.yq, a.bo, 4096, 2048, 1, stream);
+}
+#endif
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)

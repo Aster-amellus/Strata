@@ -397,9 +397,60 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
+#if defined(STRATA_USE_HIP)
+// Compare the post-SwiGLU q8 blocks as well as the scattered output rows. The
+// odd row offset and the empty group exercise tile prefixes and inactive rows.
+void check_wmma12(cudaStream_t stream) {
+    std::mt19937 rng(9070);
+    set_env("STRATA_I8_TM", "2");
+    for (int gu : {12, 13, 23}) for (int down : {13, 14}) {
+        Setup f(gu, down, 2048, 512, 512, 8, 3, rng, stream);
+        const int groups = f.plan_sizes({1, 0, 32, 64, 127, 128, 129, 256, 320, 280, 420}, 9, rng, stream);
+        std::vector<unsigned long long> blobs(groups);
+        std::vector<int32_t> bounds(groups + 1);
+        ck(cudaMemcpy(blobs.data(), f.ptr, groups * sizeof(blobs[0]), cudaMemcpyDeviceToHost), "wmma blobs");
+        ck(cudaMemcpy(bounds.data(), f.start, (groups + 1) * sizeof(bounds[0]), cudaMemcpyDeviceToHost), "wmma bounds");
+
+        set_env("STRATA_I8_WMMA12", "0");
+        const auto ref = f.result(true, 0x7f, stream);
+        const size_t hbytes = (size_t) f.cap * (f.L.n_ff / 32) * 36;
+        std::vector<uint8_t> expected(hbytes), result(hbytes);
+        ck(cudaMemcpy(expected.data(), f.scr, hbytes, cudaMemcpyDeviceToHost), "wmma reference activations");
+        for (int mode : {1, 2, 3, 4}) {   // device plan, inline 32 rows, inline 64 rows
+            set_env("STRATA_I8_WMMA_ROWS", mode == 4 ? "128" : (mode == 3 ? "64" : "32"));
+            set_env("STRATA_I8_WMMA12", mode == 1 ? "1" : "2");
+            std::vector<float> actual;
+            if (mode == 1) {
+                actual = f.result(true, 0x7f, stream);
+            } else {
+                ck(cudaMemsetAsync(f.scr, 0x7f, f.scr_bytes, stream), "inline scratch");
+                ck(cudaMemsetAsync(f.out, 0xff, f.out_floats * sizeof(float), stream), "inline output");
+                if (!k::native_expert_i8_inline(f.L, blobs.data(), bounds.data(), groups, f.dst, f.tok,
+                                                f.xq8, f.scr, f.out, stream)) {
+                    ++g_fail;
+                    std::fprintf(stderr, "WMMA inline path declined %d/%d\n", gu, down);
+                    continue;
+                }
+                ck(cudaStreamSynchronize(stream), "inline sync");
+                actual.resize(f.out_floats);
+                ck(cudaMemcpy(actual.data(), f.out, actual.size() * sizeof(float), cudaMemcpyDeviceToHost), "inline result");
+            }
+            ck(cudaMemcpy(result.data(), f.scr, hbytes, cudaMemcpyDeviceToHost), "wmma activations");
+            if (expected != result || std::memcmp(ref.data(), actual.data(), actual.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "WMMA mode %d changed %d/%d activations or output\n", mode, gu, down);
+                ++g_fail;
+            }
+        }
+    }
+    set_env("STRATA_I8_WMMA12", "0");
+    set_env("STRATA_I8_WMMA_ROWS", "32");
+    set_env("STRATA_I8_TM", "0");
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
     {   // for the log: what the device reports (the call's own limit is one of its own to find: i8_smem_limit)
@@ -425,6 +476,24 @@ int main() {
     }
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+    const bool wmma_only = argc == 2 && std::strcmp(argv[1], "--wmma12") == 0;
+    bool ran_wmma = false;
+#if defined(STRATA_USE_HIP)
+    int device = 0;
+    ck(cudaGetDevice(&device), "device");
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, device), "device properties");
+    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0) {
+        check_wmma12(s);
+        ran_wmma = true;
+    }
+#endif
+    if (wmma_only) {
+        ck(cudaStreamDestroy(s), "destroy");
+        if (!ran_wmma) return 77;
+        std::printf("gfx1201 WMMA register and inline groups: %s\n", g_fail ? "FAILED" : "bitwise identical");
+        return g_fail ? 1 : 0;
+    }
     std::mt19937 rng(20261112);
     for (const int gu : {16, 17, 18, 21, 22})
         for (const int dt : {20, 42}) {

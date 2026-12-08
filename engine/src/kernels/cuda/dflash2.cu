@@ -892,6 +892,50 @@ __device__ __forceinline__ Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
     return sg;
 }
 
+#if defined(__HIPCC__)
+// PERF: the HIP context path normally reads the same Q8 matrix once per eight tokens.
+// Each wave computes a 16-token x 16-output tile and applies the GGUF scale after each integer dot.
+__global__ void __launch_bounds__(128) context_q8_wmma_kernel(Df2Segs segments, const int8_t* xq,
+                                                              const float* xd, int n_in, int cols, int rows) {
+#if defined(__gfx1201__)
+    using Fragment = int __attribute__((ext_vector_type(2)));
+    using Dot = int __attribute__((ext_vector_type(8)));
+    const int lane = threadIdx.x & 31;
+    const int row_base = blockIdx.x * 64 + (threadIdx.x / 32) * 16;
+    if (row_base >= rows) return;
+    const Df2Seg seg = df2_pick(segments, row_base);
+    const int row = row_base - seg.row0 + (lane & 15);
+    const int col_base = blockIdx.y * 16;
+    const int input_col = min(col_base + (lane & 15), cols - 1);
+    const int half_offset = (lane >> 4) * 8;
+    const int nblocks = n_in / 32;
+    float acc[8] = {};
+    for (int block = 0; block < nblocks; ++block) {
+        const int step = block / 16, sub = block % 16;
+        const size_t wi = (size_t)(row / 8) * 8 * n_in + (size_t)step * 4096 + (row % 8) * 512 + sub * 32;
+        const size_t di = (size_t)(row / 8) * 8 * nblocks + step * 128 + (row % 8) * 16 + sub;
+        const int8_t* w = seg.q + wi + half_offset;
+        const int8_t* x = xq + (size_t)input_col * n_in + block * 32 + half_offset;
+        const Dot lo = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, *reinterpret_cast<const Fragment*>(x),
+                true, *reinterpret_cast<const Fragment*>(w), Dot{}, false);
+        const Dot dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, *reinterpret_cast<const Fragment*>(x + 16),
+                true, *reinterpret_cast<const Fragment*>(w + 16), lo, false);
+        const float dw = __half2float(seg.d[di]);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int col = col_base + (lane >> 4) * 8 + v;
+            if (col < cols) acc[v] = fmaf((float)dot[v], dw * xd[(size_t)col * nblocks + block], acc[v]);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int col = col_base + (lane >> 4) * 8 + v;
+        if (col < cols) seg.y[(size_t)col * seg.n_out + row] = acc[v];
+    }
+#endif
+}
+#endif
+
 template <int WARPS, bool COMPUTE, int UNR = 2>
 __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* xq_, const float* xd_, int n_in, int ncols) {
     const int8_t* DF2_PDL_RESTRICT xq = xq_;
@@ -2022,6 +2066,18 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "q4_draft_split_attention.cuh"
+void df2_qwen4_attention(const float* q,const float* k,const float* v,const float* kb,const float* vb,const int32_t* pos,
+                         int ring,int win,float* part,void* xq,float* xd,void* stream,const int64_t* tags,const int32_t* epoch) {
+    static_assert(kDf2MaxChunks*4*32*130 >= 8*2048+16*8*16*130, "partial scratch must contain the f32 output and 16 splits");
+    auto st=static_cast<cudaStream_t>(stream);
+    auto* partial=part+8*2048;
+    qwen4_gqa_parts<16><<<dim3(4,8,16),128,0,st>>>(q,k,v,kb,vb,pos,ring,win,tags,epoch,partial);
+    qwen4_gqa_merge<16><<<dim3(16,8),128,0,st>>>(partial,part,static_cast<int8_t*>(xq),xd);
+    check("Qwen4 split attention");
+}
+#endif
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
     df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
@@ -2046,6 +2102,15 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     const dim3 grid(groups, kDf2MaxChunks);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIP_PLATFORM_AMD__)
+    static const bool split=[] {const char* e=std::getenv("STRATA_HIP_DF2_SPLIT_GQA");return e && !std::strcmp(e,"1");}();
+    if (split && causal && q_heads==16 && kv_heads==2 && window>0 && window<=2048 && g_attn_variant==0) {
+        static strata::core::PerDeviceFlag<> tested;
+        int dev=0;
+        if (hipGetDevice(&dev)==hipSuccess && tested.get(dev,[](int id){hipDeviceProp_t p{};return hipGetDeviceProperties(&p,id)==hipSuccess && !std::strncmp(p.gcnArchName,"gfx1201",7);})) {
+            df2_qwen4_attention(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch);
+            return;
+        }
+    }
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
         attn_part_wmma_gfx11_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
@@ -2204,6 +2269,23 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     if (ncols > 8) {
+#if defined(STRATA_USE_HIP)
+        static const bool ctx_wmma = [] {
+            const char* value = std::getenv("STRATA_HIP_DF2_CTX_WMMA");
+            return value && value[0] == '1';
+        }();
+        static strata::core::PerDeviceFlag<> has_wmma;
+        int device = 0;
+        if (ctx_wmma && !mats[0].q4 && cudaGetDevice(&device) == cudaSuccess && has_wmma.get(device, [](int id) {
+                cudaDeviceProp prop{};
+                return cudaGetDeviceProperties(&prop, id) == cudaSuccess && std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0;
+            })) {
+            context_q8_wmma_kernel<<<dim3((rows + 63) / 64, (ncols + 15) / 16), 128, 0, st>>>(
+                    segs, xqp, xd, n_in, ncols, rows);
+            check("df2_gemm: batched Q8 context");
+            return;
+        }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         int dev = 0;
         if (g_gemm_variant == 0 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
