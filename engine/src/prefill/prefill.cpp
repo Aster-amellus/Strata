@@ -418,6 +418,31 @@ int64_t g_stream_min_share = 0;
 // A layer set in which EVERY layer has no MMQ tile for its formats and the fused kernels take it (UD-Q4_K_XL's Q4_K / Q5_K gate/up with a Q5_1 / Q8_0 down: STRATA_MMQ_KQ is
 // opt-in, so mmq::fits is false; the same test mmq_plan() makes, p.fo).  Its chunks below the floor take the staged walk, which has no fused entry for such a layer
 // (fz_staged needs use_mmq, or the staged entry for fused-only layers: STRATA_PF_STAGED_FO, on by default on the class below) and without it runs every routed expert on the dequantize-to-FP16 path: about 1.6 s a prompt whatever its length (stream_floor_rule.hpp).
+// Decide at planning and execution time from the same (gate/up, down) pair. Both
+// routes keep the existing GGUF blob. The opt-in only hands a pair to the local
+// grouped WMMA path if that path can consume this geometry on the current GPU.
+inline bool prefill_fused_native(int gu, int down) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const int mask=[] {
+        const char* e=std::getenv("STRATA_HIP_MOE_ROUTE");
+        if (!e) return 0;
+        if (!std::strcmp(e,"q4k")) return 1;
+        if (!std::strcmp(e,"q5k")) return 2;
+        if (!std::strcmp(e,"iq4xs")) return 4;
+        if (!std::strcmp(e,"all")) return 7;
+        return 0;
+    }();
+    if (mask && N==2048 && kFF==512 && K==8) {
+        const int pair = gu==12 && down==13 ? 1 : gu==13 && down==14 ? 2 : gu==23 && down==13 ? 4 : 0;
+        if (mask & pair) {
+            const auto layout=strata::kernels::native_expert_layout(gu,down,N,kFF);
+            if (strata::kernels::native_expert_i8_inline_batch(layout)>16 &&
+                strata::kernels::native_expert_i8_prompt(layout,1<<20)) return false;
+        }
+    }
+#endif
+    return fused::native_supported(gu,down);
+}
 inline bool layers_all_fused_only() {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return false;
@@ -429,7 +454,7 @@ inline bool layers_all_fused_only() {
 #endif
     for (const auto& f : lay.fmt) {
         if (mmq::fits(f.gu_type, kFF2) && mmq::fits(f.d_type, N)) return false;   // a layer on MMQ
-        if (!fused::native_supported(f.gu_type, f.d_type)) return false;           // a layer on the FP16 path at every size
+        if (!prefill_fused_native(f.gu_type, f.d_type)) return false;           // a layer on the FP16 path at every size
     }
     return true;
 }
@@ -846,7 +871,7 @@ inline bool fused_ring_impl(bool allow_mxf) {
     if (known != 0) return known == 1;
     bool all = !lay.fmt.empty();
     for (const auto& f : lay.fmt)
-        if (!fused::native_supported(f.gu_type, f.d_type) &&
+        if (!prefill_fused_native(f.gu_type, f.d_type) &&
             (!allow_mxf || f.had_gu || f.had_d || f.tail_off || !fp8_mxf_prefill_wanted(f.gu_type, f.d_type))) { all = false; break; }
     per_dev[allow_mxf][dev].store(all ? 1 : 2, std::memory_order_relaxed);
     return all;
@@ -2193,7 +2218,7 @@ const MmqPlan& mmq_plan() {
                 }
                 p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-                if (on && lay.native && (fused::native_supported(gt, dt) ||
+                if (on && lay.native && (prefill_fused_native(gt, dt) ||
                     (!lay.fmt[(size_t) l].had_gu && !lay.fmt[(size_t) l].had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(gt, dt)))) {
                     p.fo[(size_t) l] = 1; p.any = true;
                 }
@@ -2245,7 +2270,7 @@ const MmqPlan& mmq_plan() {
                 if (lay.native) {
                     const auto& f = lay.fmt[(size_t) l];
                     unfolded = !f.tail_off && !f.had_gu && !f.had_d;
-                    staged_ok = !f.had_gu && !f.had_d && (!f.tail_off || fo) && fused::native_supported(f.gu_type, f.d_type);
+                    staged_ok = !f.had_gu && !f.had_d && (!f.tail_off || fo) && prefill_fused_native(f.gu_type, f.d_type);
                     if (unfolded)
                         i8 = strata::kernels::native_expert_i8_prompt(strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), (int64_t) 1 << 20);
                 }
@@ -3492,7 +3517,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         if (!(mmq_plan().any && mmq_plan().layer[(size_t) l])) return false;   // the peer computes on MMQ only
-        if (lay.native && fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
+        if (lay.native && prefill_fused_native(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
     }
     Impl& h = *helper_->impl_;
     // the helper's buffers must be laid out for this chunk (the serve path lends every stage's at once)
@@ -4174,7 +4199,7 @@ bool Prefill::nibble_prompt_check(std::string& why) {
         const char* w = !mmq_plan().any || (size_t) l >= mmq_plan().layer.size() || !mmq_plan().layer[(size_t) l]
                             ? "no prompt MMQ for it (the FP16 path dequantizes GGUF blocks)"
                         : mmq_plan().wmma_only[(size_t) l] ? "the WMMA tiles read GGUF blocks"
-                        : fused::native_supported(f.gu_type, f.d_type) ? "the fused prompt kernels read GGUF blocks"
+                        : prefill_fused_native(f.gu_type, f.d_type) ? "the fused prompt kernels read GGUF blocks"
                         : mmq::matrix_bytes(f.gu_type, kFF2, N) != (size_t) core::nibble::kRows * f.gu_row ||
                                   mmq::matrix_bytes(f.d_type, N, kFF) != f.bytes - f.down_off
                             ? "MMQ's matrices are not the blob's [gate | up] and down"
@@ -6271,7 +6296,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native &&
-                                           ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
+                                           ((((!had_gu && !had_d) || fold_ok) && prefill_fused_native(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
 #else
@@ -6466,7 +6491,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             !strata::kernels::cpu::q2_native_kernels(mmq_gt) &&
                                             mmq_dt != 12 && fmt_l.tail_off == 0 && !fmt_l.had_gu && !fmt_l.had_d &&
                                             strata::kernels::cpu::i8_cpu_avx512_supported(mmq_gt, mmq_dt) &&
-                                            !fused::native_supported(mmq_gt, mmq_dt);
+                                            !prefill_fused_native(mmq_gt, mmq_dt);
 #endif
                             if (!exact_i8_pair) cpu_maybe = false;
                         }
@@ -7084,13 +7109,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
                         const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
-                                               on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
+                                               on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || prefill_fused_native(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
 #endif
-                                               fused::native_supported(mmq_gt, mmq_dt);
+                                               prefill_fused_native(mmq_gt, mmq_dt);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
                         // int8 dot-product kernels (native_expert_i8, src/kernels/cuda/i8_expert.cuh), where MMQ's gather, per-row quantize,
                         // gate/up, SwiGLU, quantize and down run.  The group's experts are read where they are (the cache slot or the ring slot:
@@ -9100,7 +9125,7 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     if (!mp.layer[(size_t) l] && !(!mmq::built() && mp.any && mp.fo[(size_t) l])) return false;
     const auto& f = lay.fmt[(size_t) l];
     if (f.had_gu || f.had_d || f.tail_off) return false;
-    return fused::native_supported(f.gu_type, f.d_type);
+    return prefill_fused_native(f.gu_type, f.d_type);
 #endif
 }
 }  // namespace
