@@ -87,6 +87,26 @@ int main(int argc, char** argv) {
     std::ofstream file(argv[1], std::ios::binary);
     if (!file)
         return 2;
+    // Match every score against the unmodified kernel in the other process,
+    // including unused columns and the open block at the end of a row.
+    constexpr int stride = cells / 4 + 2;
+    std::vector<float> keys(size_t(stride) * 128), query(rows * 4 * 128), dead(128), scores(size_t(rows) * stride);
+    for (auto* x : {&keys, &query, &dead})
+        for (auto& v : *x)
+            v = float(int(rng() % 32521) - 16260) / 8192.f;
+    Buf<float> ik(keys.size()), iq(query.size()), de(dead.size()), so(scores.size());
+    ik.put(keys);
+    iq.put(query);
+    de.put(dead);
+    for (int n = 1; n <= rows; ++n) {
+        ck(hipMemset(so.p, 0, (size_t(n) * stride * sizeof(float))));
+        k::qsa_block_scores(ik.p, de.p, iq.p, dt.p, n, stride, sh, so.p, nullptr);
+        ck(hipMemcpy(scores.data(), so.p, (size_t(n) * stride * sizeof(float)), hipMemcpyDeviceToHost));
+        for (int i = 0; i < n * stride; ++i)
+            if (!std::isfinite(scores[i]))
+                return 1;
+        file.write(reinterpret_cast<const char*>(scores.data()), std::streamsize((size_t(n) * stride * sizeof(float))));
+    }
     for (int fmt : {0, 1}) {
 #if defined(STRATA_KV_FP8)
         p.fp8 = fmt != 0;
